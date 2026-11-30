@@ -921,6 +921,7 @@ BEGIN
  IF v_hash IS NULL THEN RETURN jsonb_build_object('status','not_found'); END IF;
  IF NOT (EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t WHERE t.ticket_digest=v_hash AND t.manager_auth_id=v_actor AND t.club_id=p_club AND t.member_id=p_member AND t.account_kind='registered' AND club_invite_private.manager_ok(v_actor,p_club,p_member)
  AND t.email_digest=club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email))
+ AND t.delivery_digest=club_invite_private.request_fingerprint(jsonb_build_array('delivery-address-v1',club_invite_private.trim_invite_email(p_email)))
  AND ((t.consumed_at IS NULL AND t.expires_at>clock_timestamp())
    OR (t.consumed_at IS NOT NULL AND t.consumed_operation_id=p_operation_id AND t.result_link_id IS NOT NULL
      AND EXISTS(SELECT 1 FROM public.player_profile_link_requests r WHERE r.id=t.result_link_id
@@ -931,6 +932,7 @@ BEGIN
  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF NOT (EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t WHERE t.ticket_digest=v_hash AND t.manager_auth_id=v_actor AND t.club_id=p_club AND t.member_id=p_member AND t.account_kind='registered' AND club_invite_private.manager_ok(v_actor,p_club,p_member)
  AND t.email_digest=club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email))
+ AND t.delivery_digest=club_invite_private.request_fingerprint(jsonb_build_array('delivery-address-v1',club_invite_private.trim_invite_email(p_email)))
  AND ((t.consumed_at IS NULL AND t.expires_at>clock_timestamp())
    OR (t.consumed_at IS NOT NULL AND t.consumed_operation_id=p_operation_id AND t.result_link_id IS NOT NULL
      AND EXISTS(SELECT 1 FROM public.player_profile_link_requests r WHERE r.id=t.result_link_id
@@ -945,6 +947,7 @@ BEGIN
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_mail_digest:=club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email));
  IF v_mail_digest IS NULL OR v_mail_digest IS DISTINCT FROM v_t.email_digest
+ OR v_t.delivery_digest IS DISTINCT FROM club_invite_private.request_fingerprint(jsonb_build_array('delivery-address-v1',club_invite_private.trim_invite_email(p_email)))
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  SELECT a.account_kind,a.target_auth_id INTO v_kind,v_target
    FROM club_invite_private.classify_account(club_invite_private.trim_invite_email(p_email)) a;

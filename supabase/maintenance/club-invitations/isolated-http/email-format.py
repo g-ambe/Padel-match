@@ -21,6 +21,9 @@ print('PASS owner-only invitation gate denies direct public/service RPCs in isol
 # must finish before it is released. This measures direct HTTP RPC behavior.
 locked_invite=str(uuid.uuid4());locked_member=str(uuid.uuid4());locked_source=str(uuid.uuid4())
 db("INSERT INTO public.player_profiles(id,display_name) VALUES('%s','権限試験'); INSERT INTO public.club_members(id,club_id,player_profile_id,role) VALUES('%s','%s','%s','member'); INSERT INTO club_invite_private.invitations(id,club_id,member_id,source_profile_id,inviter_auth_id,email_digest,generation,created_at,expires_at) VALUES('%s','%s','%s','%s','%s',club_invite_private.email_hmac('recipient-0802@example.test'),1,clock_timestamp(),clock_timestamp()+interval '1 day');"%(locked_source,locked_member,club,locked_source,locked_invite,club,locked_member,locked_source,mgr))
+search_member=str(uuid.uuid4());search_source=str(uuid.uuid4())
+db("INSERT INTO public.player_profiles(id,display_name) VALUES('%s','検索試験'); INSERT INTO public.club_members(id,club_id,player_profile_id,role) VALUES('%s','%s','%s','member');"%(search_source,search_member,club,search_source))
+status,search=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':search_member,'p_email':recipient},mgr_token);assert status==200 and search.get('status')=='registered'
 locker=subprocess.Popen(['docker','--host=unix:///var/run/docker.sock','exec','-e','PGAPPNAME=task0802_lock_fixture',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-c',"BEGIN; SELECT profile_link_private.serialize_operations(); SELECT pg_sleep(8); COMMIT;"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
 try:
  for _ in range(60):
@@ -28,7 +31,8 @@ try:
   time.sleep(.1)
  else:raise AssertionError('synthetic shared-lock holder did not start')
  missing=str(uuid.uuid4()); other=tokens[outsider]
- cases=[('/rpc/preview_my_club_invite',{'p_invite':locked_invite,'p_generation':1},other),
+ cases=[('/rpc/consume_club_invite_lookup',{'p_club':club,'p_member':search_member,'p_email':recipient.upper(),'p_ticket':search['ticket'],'p_operation_id':str(uuid.uuid4()),'p_confirm_registered':True},mgr_token),
+        ('/rpc/preview_my_club_invite',{'p_invite':locked_invite,'p_generation':1},other),
         ('/rpc/cancel_club_invite',{'p_invite':locked_invite,'p_generation':1},other),
         ('/rpc/preview_my_club_invite',{'p_invite':missing,'p_generation':1},other),
         ('/rpc/cancel_club_invite',{'p_invite':missing,'p_generation':1},mgr_token),
@@ -170,6 +174,12 @@ old_request['p_email']=' K@EXAMPLE.COM '
 status,denied=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and denied.get('status')=='not_found'
 assert db('SELECT count(*) FROM club_invite_private.send_attempts')==count
 old_request['p_email']='k@example.com'
+# A real legacy-shaped synthetic ticket, not a newly issued ticket standing
+# in for one: clear only the synthetic keyed delivery binding.
+db("UPDATE club_invite_private.lookup_tickets SET delivery_digest=NULL WHERE ticket_digest=club_invite_private.secret_hash('%s')"%old_ticket['ticket'])
+status,denied=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and denied.get('status')=='not_found'
+assert db('SELECT count(*) FROM club_invite_private.send_attempts')==count
+db("UPDATE club_invite_private.lookup_tickets SET delivery_digest=club_invite_private.request_fingerprint(jsonb_build_array('delivery-address-v1','k@example.com')) WHERE ticket_digest=club_invite_private.secret_hash('%s')"%old_ticket['ticket'])
 status,accepted=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and accepted.get('status')=='reserved',(status,accepted.get('status'))
 status,replay=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and replay.get('operation_id')==old_request['p_operation_id']
 # Synthetic legacy reservation with unsupported stored address: claim must

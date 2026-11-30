@@ -17,6 +17,55 @@ assert status==200 and disabled.get('status')=='unavailable',(status,disabled)
 assert db("SELECT has_function_privilege('authenticated','club_invite_private.set_operations_enabled(boolean)','EXECUTE') OR has_function_privilege('service_role','club_invite_private.set_operations_enabled(boolean)','EXECUTE')")=='f'
 db("SELECT club_invite_private.set_operations_enabled(true)")
 print('PASS owner-only invitation gate denies direct public/service RPCs in isolated DB',flush=True)
+# Hold the existing shared profile-link lock; invalid and no-invite calls
+# must finish before it is released. This measures direct HTTP RPC behavior.
+locker=subprocess.Popen(['docker','--host=unix:///var/run/docker.sock','exec','-e','PGAPPNAME=task0802_lock_fixture',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-c',"BEGIN; SELECT profile_link_private.serialize_operations(); SELECT pg_sleep(8); COMMIT;"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+try:
+ for _ in range(60):
+  if db("SELECT count(*) FROM pg_stat_activity WHERE application_name='task0802_lock_fixture' AND wait_event='PgSleep'")=='1':break
+  time.sleep(.1)
+ else:raise AssertionError('synthetic shared-lock holder did not start')
+ missing=str(uuid.uuid4()); other=tokens[outsider]
+ cases=[('/rpc/preview_my_club_invite',{'p_invite':missing,'p_generation':1},other),
+        ('/rpc/cancel_club_invite',{'p_invite':missing,'p_generation':1},mgr_token),
+        ('/rpc/reject_my_club_invite',{'p_invite':missing,'p_generation':1,'p_operation_id':str(uuid.uuid4())},other),
+        ('/rpc/list_my_club_invites',{},other),
+        ('/rpc/claim_club_invite_send',{'p_operation_id':str(uuid.uuid4())},service)]
+ for path,payload,token in cases:
+  start=time.monotonic();status,result=http(R,path,payload,token);elapsed=time.monotonic()-start
+  assert status==200 and elapsed<2,(path,status,elapsed,result)
+finally:
+ locker.wait(timeout=12)
+print('PASS missing/unauthorized HTTP operations avoid the held shared lock',flush=True)
+# An authorized check in one group must not globally settle another group's
+# expired invitation; owner maintenance remains the only global path.
+foreign_id=str(uuid.uuid4())
+db("INSERT INTO club_invite_private.invitations(id,club_id,member_id,source_profile_id,inviter_auth_id,email_digest,generation,created_at,expires_at) VALUES('%s',gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),decode(repeat('dd',32),'hex'),1,clock_timestamp()-interval '8 days',clock_timestamp()-interval '1 day 1 minute')"%foreign_id)
+status,probe=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':member,'p_email':'scoped-check@example.test'},mgr_token);assert status==200 and probe.get('status')=='signup_required',(status,probe)
+assert db("SELECT status FROM club_invite_private.invitations WHERE id='%s'"%foreign_id)=='pending'
+print('PASS unrelated expired group invitation not globally settled by member check',flush=True)
+# Stop and an in-flight request queue behind the same shared lock. The
+# stop wins first; the request must recheck the gate after it acquires it.
+holder=subprocess.Popen(['docker','--host=unix:///var/run/docker.sock','exec','-e','PGAPPNAME=task0802_gate_holder',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-c',"BEGIN; SELECT profile_link_private.serialize_operations(); SELECT pg_sleep(5); COMMIT;"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+stopper=None
+try:
+ for _ in range(50):
+  if db("SELECT count(*) FROM pg_stat_activity WHERE application_name='task0802_gate_holder' AND wait_event='PgSleep'")=='1':break
+  time.sleep(.1)
+ else:raise AssertionError('gate holder did not start')
+ stopper=subprocess.Popen(['docker','--host=unix:///var/run/docker.sock','exec','-e','PGAPPNAME=task0802_gate_stopper',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-c','SELECT club_invite_private.set_operations_enabled(false)'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+ for _ in range(40):
+  if db("SELECT count(*) FROM pg_stat_activity WHERE application_name='task0802_gate_stopper' AND wait_event='advisory'")=='1':break
+  time.sleep(.1)
+ else:raise AssertionError('gate stopper did not wait')
+ status,result=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':member,'p_email':'race@example.test'},mgr_token)
+ assert status==200 and result.get('status')=='unavailable',(status,result)
+ assert stopper.wait(timeout=8)==0
+finally:
+ holder.wait(timeout=8)
+ if stopper and stopper.poll() is None:stopper.wait(timeout=8)
+ db("SELECT club_invite_private.set_operations_enabled(true)")
+print('PASS stop wins shared-lock race and queued request rechecks gate',flush=True)
 valid=['a@example.com','First.Last+tag@example.co.jp','user@xn--e1afmkfd.xn--p1ai']
 invalid=['K@example.com','İ@example.com','利用者@example.com','a@例え.jp','a..b@example.com','.a@example.com','a@example..com','a@-test.com','a@test-.com','a@localhost','a b@example.com','a'*65+'@example.com','a@'+'x'*64+'.com']
 for address in valid+invalid:
@@ -78,6 +127,17 @@ assert db('SELECT count(*) FROM public.player_profile_merges')==before_merges
 db("SELECT club_invite_private.set_operations_enabled(true)")
 status,allowed=http(R,'/rpc/review_player_profile_link_named',review,tokens[recipient]);assert status==200 and allowed.get('status')=='approved',(status,allowed)
 print('PASS invitation-marked existing link blocked during gate stop and succeeds after resume',flush=True)
+# A normal legacy link has no invitation marker and remains available when
+# only the invitation gate is disabled.
+normal_member='40000000-0000-4000-8000-000000000068';normal_source='20000000-0000-4000-8000-000000000068'
+db("INSERT INTO public.player_profiles(id,display_name) VALUES('%s','通常連携'); INSERT INTO public.club_members(id,club_id,player_profile_id,role) VALUES('%s','%s','%s','member');"%(normal_source,normal_member,club,normal_source))
+db("SELECT club_invite_private.set_operations_enabled(false)")
+status,normal=http(R,'/rpc/request_player_profile_link',{'p_club_id':club,'p_member_id':normal_member,'p_target_auth_user_id':ids[outsider]},mgr_token);assert status==200 and isinstance(normal,str),(status,normal)
+status,details=http(R,'/rpc/get_player_profile_link_request',{'p_request_id':normal},tokens[outsider]);assert status==200 and details.get('review_token')
+normal_review={'p_request_id':normal,'p_review_token':details['review_token'],'p_club_display_name':'通常の本人','p_expected_club_display_name':None,'p_public_confirmation':True}
+status,normal_result=http(R,'/rpc/review_player_profile_link_named',normal_review,tokens[outsider]);assert status==200 and normal_result.get('status')=='approved',(status,normal_result)
+db("SELECT club_invite_private.set_operations_enabled(true)")
+print('PASS ordinary non-invitation profile link while invitation gate stopped',flush=True)
 print('PASS existing registered ticket rejects non-ASCII original without consuming, ASCII case and outer spaces link correctly',flush=True)
 # A previously issued ticket can be replayed only with a currently acceptable
 # original; the normalized digest itself cannot prove the historical original.

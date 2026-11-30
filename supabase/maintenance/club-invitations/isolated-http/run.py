@@ -36,6 +36,7 @@ try:
  if os.environ.get('TASK0802_APP') == '1': names_to_run=('app-flow.py',)
  if os.environ.get('TASK0802_COMBINED') == '1': names_to_run=('combined-flow.py',)
  if os.environ.get('TASK0802_EMAIL') == '1': names_to_run=('email-format.py',)
+ if os.environ.get('TASK0802_OPERATIONS') == '1': names_to_run=('auth-check.py','operations.py')
  for name in names_to_run:run(['python3',str(H/name)])
  print('PASS selected local Auth / Mailpit / PostgREST tests; see omissions')
 finally:

@@ -50,7 +50,7 @@ assert val("SELECT send_enabled::text FROM club_invite_private.settings")=='fals
 r=sql('UPDATE club_invite_private.settings SET send_enabled=true;',False);assert r.returncode and 'club_invite_review_send_off' in r.stderr
 assert val("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='club_invite_private' AND c.relkind='r' AND c.relrowsecurity")=='6'
 assert val("SELECT has_schema_privilege('authenticated','club_invite_private','USAGE') OR has_schema_privilege('anon','club_invite_private','USAGE')")=='f'
-print('PASS 6 tables/32 internal/14 public RPC, RLS, private schema ACL, hard OFF',flush=True)
+print('PASS 6 tables/36 internal/14 public RPC, RLS, private schema ACL, hard OFF',flush=True)
 r=sql(approval+candidate,False);assert r.returncode and ('catalog drift' in r.stderr or 'already installed' in r.stderr)
 print('PASS reapplication rejected',flush=True)
 print('local catalog entries:',count,'missing:',catalog['missing'],'(not production)',flush=True)

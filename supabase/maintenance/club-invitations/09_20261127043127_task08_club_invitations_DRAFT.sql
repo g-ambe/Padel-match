@@ -1301,25 +1301,43 @@ BEGIN
  IF p_operation_id IS NULL THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
  SELECT * INTO v_a FROM club_invite_private.send_attempts WHERE operation_id=p_operation_id;
  IF NOT FOUND OR v_a.status<>'reserved' THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
+ IF v_a.reserved_at<=clock_timestamp()-interval '2 minutes' THEN
+  -- A denial path returns without later taking the shared lock. The row
+  -- share serializes this targeted update with the owner-only stop.
+  SELECT operations_enabled INTO v_enabled FROM club_invite_private.settings WHERE singleton FOR SHARE;
+  IF v_enabled IS NOT TRUE THEN RETURN jsonb_build_object('status','unavailable'); END IF;
+  RETURN club_invite_private.fail_reservation(p_operation_id,'not_claimed'); END IF;
  IF NOT EXISTS(SELECT 1 FROM club_invite_private.invitations i
    WHERE i.id=v_a.invite_id AND i.club_id=v_a.club_id AND i.member_id=v_a.member_id
     AND i.email_digest=v_a.email_digest AND club_invite_private.invite_usable(i,v_a.generation)
     AND ((v_a.reservation_auth_kind='manager' AND club_invite_private.manager_ok(v_a.reservation_actor_auth_id,i.club_id,i.member_id))
       OR (v_a.reservation_auth_kind='recipient' AND club_invite_private.precheck_recipient(v_a.reservation_actor_auth_id,i.id,i.generation))
-      OR (v_a.reservation_auth_kind='bearer' AND v_a.reservation_actor_auth_id IS NULL)))
- THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
+      OR (v_a.reservation_auth_kind='bearer' AND v_a.reservation_actor_auth_id IS NULL))) THEN
+  -- Return immediately: never acquire the shared lock after this row lock.
+  SELECT operations_enabled INTO v_enabled FROM club_invite_private.settings WHERE singleton FOR SHARE;
+  IF v_enabled IS NOT TRUE THEN RETURN jsonb_build_object('status','unavailable'); END IF;
+  RETURN club_invite_private.fail_reservation(p_operation_id,'cancelled_before_claim'); END IF;
  PERFORM profile_link_private.serialize_operations();
  IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  SELECT * INTO v_a FROM club_invite_private.send_attempts WHERE operation_id=p_operation_id;
  IF NOT FOUND OR v_a.status<>'reserved' THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
+ IF v_a.reserved_at<=clock_timestamp()-interval '2 minutes' THEN
+  -- A denial path returns without later taking the shared lock. The row
+  -- share serializes this targeted update with the owner-only stop.
+  SELECT operations_enabled INTO v_enabled FROM club_invite_private.settings WHERE singleton FOR SHARE;
+  IF v_enabled IS NOT TRUE THEN RETURN jsonb_build_object('status','unavailable'); END IF;
+  RETURN club_invite_private.fail_reservation(p_operation_id,'not_claimed'); END IF;
  IF NOT EXISTS(SELECT 1 FROM club_invite_private.invitations i
    WHERE i.id=v_a.invite_id AND i.club_id=v_a.club_id AND i.member_id=v_a.member_id
     AND i.email_digest=v_a.email_digest AND club_invite_private.invite_usable(i,v_a.generation)
     AND ((v_a.reservation_auth_kind='manager' AND club_invite_private.manager_ok(v_a.reservation_actor_auth_id,i.club_id,i.member_id))
       OR (v_a.reservation_auth_kind='recipient' AND club_invite_private.precheck_recipient(v_a.reservation_actor_auth_id,i.id,i.generation))
-      OR (v_a.reservation_auth_kind='bearer' AND v_a.reservation_actor_auth_id IS NULL)))
- THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
+      OR (v_a.reservation_auth_kind='bearer' AND v_a.reservation_actor_auth_id IS NULL))) THEN
+  -- Return immediately: never acquire the shared lock after this row lock.
+  SELECT operations_enabled INTO v_enabled FROM club_invite_private.settings WHERE singleton FOR SHARE;
+  IF v_enabled IS NOT TRUE THEN RETURN jsonb_build_object('status','unavailable'); END IF;
+  RETURN club_invite_private.fail_reservation(p_operation_id,'cancelled_before_claim'); END IF;
  PERFORM club_invite_private.settle_scoped(v_a.member_id,v_a.invite_id,v_a.email_digest);
  SELECT * INTO v_a FROM club_invite_private.send_attempts
   WHERE operation_id=p_operation_id FOR UPDATE;
@@ -3491,25 +3509,43 @@ BEGIN
  IF p_operation_id IS NULL THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
  SELECT * INTO v_a FROM club_invite_private.send_attempts WHERE operation_id=p_operation_id;
  IF NOT FOUND OR v_a.status<>'reserved' THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
+ IF v_a.reserved_at<=clock_timestamp()-interval '2 minutes' THEN
+  -- A denial path returns without later taking the shared lock. The row
+  -- share serializes this targeted update with the owner-only stop.
+  SELECT operations_enabled INTO v_enabled FROM club_invite_private.settings WHERE singleton FOR SHARE;
+  IF v_enabled IS NOT TRUE THEN RETURN jsonb_build_object('status','unavailable'); END IF;
+  RETURN club_invite_private.fail_reservation(p_operation_id,'not_claimed'); END IF;
  IF NOT EXISTS(SELECT 1 FROM club_invite_private.invitations i
    WHERE i.id=v_a.invite_id AND i.club_id=v_a.club_id AND i.member_id=v_a.member_id
     AND i.email_digest=v_a.email_digest AND club_invite_private.invite_usable(i,v_a.generation)
     AND ((v_a.reservation_auth_kind='manager' AND club_invite_private.manager_ok(v_a.reservation_actor_auth_id,i.club_id,i.member_id))
       OR (v_a.reservation_auth_kind='recipient' AND club_invite_private.precheck_recipient(v_a.reservation_actor_auth_id,i.id,i.generation))
-      OR (v_a.reservation_auth_kind='bearer' AND v_a.reservation_actor_auth_id IS NULL)))
- THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
+      OR (v_a.reservation_auth_kind='bearer' AND v_a.reservation_actor_auth_id IS NULL))) THEN
+  -- Return immediately: never acquire the shared lock after this row lock.
+  SELECT operations_enabled INTO v_enabled FROM club_invite_private.settings WHERE singleton FOR SHARE;
+  IF v_enabled IS NOT TRUE THEN RETURN jsonb_build_object('status','unavailable'); END IF;
+  RETURN club_invite_private.fail_reservation(p_operation_id,'cancelled_before_claim'); END IF;
  PERFORM profile_link_private.serialize_operations();
  IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  SELECT * INTO v_a FROM club_invite_private.send_attempts WHERE operation_id=p_operation_id;
  IF NOT FOUND OR v_a.status<>'reserved' THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
+ IF v_a.reserved_at<=clock_timestamp()-interval '2 minutes' THEN
+  -- A denial path returns without later taking the shared lock. The row
+  -- share serializes this targeted update with the owner-only stop.
+  SELECT operations_enabled INTO v_enabled FROM club_invite_private.settings WHERE singleton FOR SHARE;
+  IF v_enabled IS NOT TRUE THEN RETURN jsonb_build_object('status','unavailable'); END IF;
+  RETURN club_invite_private.fail_reservation(p_operation_id,'not_claimed'); END IF;
  IF NOT EXISTS(SELECT 1 FROM club_invite_private.invitations i
    WHERE i.id=v_a.invite_id AND i.club_id=v_a.club_id AND i.member_id=v_a.member_id
     AND i.email_digest=v_a.email_digest AND club_invite_private.invite_usable(i,v_a.generation)
     AND ((v_a.reservation_auth_kind='manager' AND club_invite_private.manager_ok(v_a.reservation_actor_auth_id,i.club_id,i.member_id))
       OR (v_a.reservation_auth_kind='recipient' AND club_invite_private.precheck_recipient(v_a.reservation_actor_auth_id,i.id,i.generation))
-      OR (v_a.reservation_auth_kind='bearer' AND v_a.reservation_actor_auth_id IS NULL)))
- THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
+      OR (v_a.reservation_auth_kind='bearer' AND v_a.reservation_actor_auth_id IS NULL))) THEN
+  -- Return immediately: never acquire the shared lock after this row lock.
+  SELECT operations_enabled INTO v_enabled FROM club_invite_private.settings WHERE singleton FOR SHARE;
+  IF v_enabled IS NOT TRUE THEN RETURN jsonb_build_object('status','unavailable'); END IF;
+  RETURN club_invite_private.fail_reservation(p_operation_id,'cancelled_before_claim'); END IF;
  PERFORM club_invite_private.settle_scoped(v_a.member_id,v_a.invite_id,v_a.email_digest);
  SELECT * INTO v_a FROM club_invite_private.send_attempts
   WHERE operation_id=p_operation_id FOR UPDATE;

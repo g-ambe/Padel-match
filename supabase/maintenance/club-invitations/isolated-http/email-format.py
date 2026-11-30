@@ -19,6 +19,8 @@ db("SELECT club_invite_private.set_operations_enabled(true)")
 print('PASS owner-only invitation gate denies direct public/service RPCs in isolated DB',flush=True)
 # Hold the existing shared profile-link lock; invalid and no-invite calls
 # must finish before it is released. This measures direct HTTP RPC behavior.
+locked_invite=str(uuid.uuid4());locked_member=str(uuid.uuid4());locked_source=str(uuid.uuid4())
+db("INSERT INTO public.player_profiles(id,display_name) VALUES('%s','権限試験'); INSERT INTO public.club_members(id,club_id,player_profile_id,role) VALUES('%s','%s','%s','member'); INSERT INTO club_invite_private.invitations(id,club_id,member_id,source_profile_id,inviter_auth_id,email_digest,generation,created_at,expires_at) VALUES('%s','%s','%s','%s','%s',club_invite_private.email_hmac('recipient-0802@example.test'),1,clock_timestamp(),clock_timestamp()+interval '1 day');"%(locked_source,locked_member,club,locked_source,locked_invite,club,locked_member,locked_source,mgr))
 locker=subprocess.Popen(['docker','--host=unix:///var/run/docker.sock','exec','-e','PGAPPNAME=task0802_lock_fixture',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-c',"BEGIN; SELECT profile_link_private.serialize_operations(); SELECT pg_sleep(8); COMMIT;"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
 try:
  for _ in range(60):
@@ -26,7 +28,9 @@ try:
   time.sleep(.1)
  else:raise AssertionError('synthetic shared-lock holder did not start')
  missing=str(uuid.uuid4()); other=tokens[outsider]
- cases=[('/rpc/preview_my_club_invite',{'p_invite':missing,'p_generation':1},other),
+ cases=[('/rpc/preview_my_club_invite',{'p_invite':locked_invite,'p_generation':1},other),
+        ('/rpc/cancel_club_invite',{'p_invite':locked_invite,'p_generation':1},other),
+        ('/rpc/preview_my_club_invite',{'p_invite':missing,'p_generation':1},other),
         ('/rpc/cancel_club_invite',{'p_invite':missing,'p_generation':1},mgr_token),
         ('/rpc/reject_my_club_invite',{'p_invite':missing,'p_generation':1,'p_operation_id':str(uuid.uuid4())},other),
         ('/rpc/list_my_club_invites',{},other),
@@ -34,8 +38,10 @@ try:
  for path,payload,token in cases:
   start=time.monotonic();status,result=http(R,path,payload,token);elapsed=time.monotonic()-start
   assert status==200 and elapsed<2,(path,status,elapsed,result)
+  if path!='/rpc/list_my_club_invites':assert result.get('status') in ('not_found','not_claimable'),(path,result)
 finally:
  locker.wait(timeout=12)
+ db("DELETE FROM club_invite_private.invitations WHERE id='%s'; DELETE FROM public.club_members WHERE id='%s'; DELETE FROM public.player_profiles WHERE id='%s';"%(locked_invite,locked_member,locked_source))
 print('PASS missing/unauthorized HTTP operations avoid the held shared lock',flush=True)
 # An authorized check in one group must not globally settle another group's
 # expired invitation; owner maintenance remains the only global path.
@@ -66,6 +72,19 @@ finally:
  if stopper and stopper.poll() is None:stopper.wait(timeout=8)
  db("SELECT club_invite_private.set_operations_enabled(true)")
 print('PASS stop wins shared-lock race and queued request rechecks gate',flush=True)
+# Revoked manager rights fail the same reservation without a global cleanup
+# and preserve the charged attempt; restore only the synthetic fixture role.
+revoked_member=str(uuid.uuid4());revoked_source=str(uuid.uuid4())
+db("INSERT INTO public.player_profiles(id,display_name) VALUES('%s','権限取消'); INSERT INTO public.club_members(id,club_id,player_profile_id,role) VALUES('%s','%s','%s','member');"%(revoked_source,revoked_member,club,revoked_source))
+status,checked=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':revoked_member,'p_email':'revoke-claim@example.test'},mgr_token);assert status==200 and checked.get('status')=='signup_required',(status,checked)
+revoked_op=str(uuid.uuid4());status,reserved=http(R,'/rpc/reserve_club_invite_send',{'p_actor':mgr,'p_club':club,'p_member':revoked_member,'p_operation_id':revoked_op,'p_ticket':checked['ticket'],'p_email':'revoke-claim@example.test'},service);assert status==200 and reserved.get('status')=='reserved'
+try:
+ db("UPDATE public.club_members SET role='member' WHERE club_id='%s' AND profile_id='%s'"%(club,mgr))
+ status,claim=http(R,'/rpc/claim_club_invite_send',{'p_operation_id':revoked_op},service);assert status==200 and claim.get('status')=='not_claimable',(status,claim)
+ assert db("SELECT status||'|'||failure_code FROM club_invite_private.send_attempts WHERE operation_id='%s'"%revoked_op)=='failed|cancelled_before_claim'
+finally:
+ db("UPDATE public.club_members SET role='main_admin' WHERE club_id='%s' AND profile_id='%s'"%(club,mgr))
+print('PASS revoked authority rejects claim and preserves one failed attempt',flush=True)
 valid=['a@example.com','First.Last+tag@example.co.jp','user@xn--e1afmkfd.xn--p1ai']
 invalid=['K@example.com','İ@example.com','利用者@example.com','a@例え.jp','a..b@example.com','.a@example.com','a@example..com','a@-test.com','a@test-.com','a@localhost','a b@example.com','a'*65+'@example.com','a@'+'x'*64+'.com']
 for address in valid+invalid:
@@ -78,7 +97,7 @@ for address in invalid:
 assert db("SELECT (SELECT coalesce(sum(cardinality(accepted_at)),0) FROM club_invite_private.lookup_limits)||'|'||(SELECT count(*) FROM club_invite_private.send_attempts)")==before
 for raw in ['利用者@example.com','K@example.com','İ@example.com']:
  bad=dict(args,p_email=raw);status,result=http(R,'/rpc/reserve_club_invite_send',bad,service);assert status==200 and result.get('status')=='invalid',(status,result)
-assert db('SELECT count(*) FROM club_invite_private.send_attempts')=='0'
+assert db('SELECT count(*) FROM club_invite_private.send_attempts')==before.split('|')[1]
 puny='user@xn--e1afmkfd.xn--p1ai';padded='\u00a0 \tUSER@XN--E1AFMKFD.XN--P1AI\n\ufeff';status,result=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':member,'p_email':padded},mgr_token);assert status==200 and result.get('status')=='signup_required',(status,result)
 request=dict(args,p_email=padded,p_ticket=result['ticket'],p_operation_id=str(uuid.uuid4()));status,result=http(R,'/rpc/reserve_club_invite_send',request,service);assert status==200 and result.get('status')=='reserved',(status,result)
 status,result=http(R,'/rpc/claim_club_invite_send',{'p_operation_id':request['p_operation_id']},service);assert status==200 and result.get('status')=='claimed' and result.get('email')=='USER@XN--E1AFMKFD.XN--P1AI'

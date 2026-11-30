@@ -60,6 +60,14 @@ assert db('SELECT count(*) FROM club_invite_private.send_attempts')==count
 old_request['p_email']=' K@EXAMPLE.COM '
 status,accepted=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and accepted.get('status')=='reserved',(status,accepted.get('status'))
 status,replay=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and replay.get('operation_id')==old_request['p_operation_id']
-print('PASS existing ticket rejects Unicode original before quota and accepts supported ASCII case/space replay',flush=True)
+# Synthetic legacy reservation with unsupported stored address: claim must
+# stop before delivery; the pre-existing attempt remains counted.
+legacy_id=accepted['invite_id'];legacy_op=old_request['p_operation_id']
+db("UPDATE club_invite_private.invitations SET email_ciphertext=club_invite_private.encrypt_email('利用者@example.com'),email_digest=club_invite_private.email_hmac('利用者@example.com') WHERE id='%s'; UPDATE club_invite_private.send_attempts SET email_digest=club_invite_private.email_hmac('利用者@example.com') WHERE operation_id='%s';"%(legacy_id,legacy_op))
+before_claim=db('SELECT count(*) FROM club_invite_private.send_attempts')
+status,claim=http(R,'/rpc/claim_club_invite_send',{'p_operation_id':legacy_op},service);assert status==200 and claim.get('status')=='not_claimable',(status,claim.get('status'))
+assert db('SELECT count(*) FROM club_invite_private.send_attempts')==before_claim
+assert db("SELECT status||':'||failure_code FROM club_invite_private.send_attempts WHERE operation_id='%s'"%legacy_op)=='failed:cancelled_before_claim'
+print('PASS existing ticket rejects Unicode original, supported ASCII replay works, legacy unsupported claim stops without a new attempt',flush=True)
 
 print('PASS ASCII/Punycode, malformed rejection before lookup/send quota, existing normalization, Punycode reservation/claim, supported Punycode resend, legacy unsupported resend denial and local Auth signup/login',flush=True)

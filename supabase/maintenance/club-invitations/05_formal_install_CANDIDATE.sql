@@ -1166,6 +1166,9 @@ BEGIN
  -- Secret/key/config or current account drift must stop the claim.
  BEGIN
   v_email:=club_invite_private.decrypt_email(v_i.email_ciphertext,v_i.email_digest);
+  -- Legacy reservations may predate the transport-format gate.
+  IF NOT club_invite_private.supported_delivery_email(v_email)
+  THEN RETURN club_invite_private.fail_reservation(p_operation_id,'cancelled_before_claim'); END IF;
   SELECT account_kind INTO v_kind FROM club_invite_private.classify_account(v_email);
   IF v_kind IS NULL OR v_kind='conflict'
      OR (v_a.request_kind='initial' AND v_kind IS DISTINCT FROM 'signup_required')

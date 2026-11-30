@@ -12,7 +12,7 @@ import { useSessionAccount } from "./use-session-account";
 import { tutorialSteps, type DemoStep, type ExperienceKind } from "@/lib/tutorial-content";
 import { padelBoardHref } from "@/lib/padel-board";
 import { useScoreSaves } from "./score-save-provider";
-import { getSupabaseClient } from "@/lib/supabase";
+import { getSupabaseClient, getVerifiedAccountClient } from "@/lib/supabase";
 import styles from "./global-menu.module.css";
 
 // Lucide menu: https://lucide.dev/icons/menu (SVG内にライセンスを保持する)。
@@ -39,6 +39,7 @@ export function GlobalMenu() {
   const account = useSessionAccount(), tutorial = useTutorial();
   const unreadCount = account.ready && account.id === unreadState.owner ? unreadState.count : 0;
   const setUnreadCount = useCallback((count:number)=>setUnreadState(previous=>previous.owner===account.id && previous.count===count ? previous : {owner:account.id,count}),[account.id]);
+  const setNotificationUnread = useCallback((count:number,owner:string|null)=>setUnreadState(previous=>previous.owner===owner && previous.count===count ? previous : {owner,count}),[]);
   const hasSession = account.ready && !!account.id;
   const [panel, setPanel] = useState("menu");
   const [practiceKind, setPracticeKind] = useState<ExperienceKind>("topic");
@@ -81,9 +82,9 @@ export function GlobalMenu() {
       if(open&&panel==="notifications")return;
       if (!hasSession || !owner) { setUnreadCount(0);return; }
       if (!supabase) return;
-      const {data,error}=await supabase.auth.getUser();
-      if(!active || error || data.user?.id!==owner)return;
-      const { count } = await supabase.from("notifications").select("id", { count: "exact", head: true }).eq("is_read", false);
+      const scoped=await getVerifiedAccountClient(owner);
+      if(!active || !scoped)return;
+      const { count } = await scoped.from("notifications").select("id", { count: "exact", head: true }).eq("target_auth_user_id",owner).eq("is_read", false);
       if(active)setUnreadCount(count ?? 0);
     };
     void loadUnread();
@@ -185,7 +186,7 @@ export function GlobalMenu() {
             panel==="settings"?<SettingsContent onNavigate={closeMenu} onAbout={()=>setPanel("about")}/>:
             panel==="help"?<HelpManual onExperience={(steps,kind)=>void experience(steps,kind)}/>:
             panel==="about"?<AboutContent onNavigate={closeMenu} onHelp={()=>setPanel("help")}/>:
-            panel==="notifications"?<NotificationsContent onNavigate={closeMenu} onUnreadChange={setUnreadCount}/>:
+            panel==="notifications"?<NotificationsContent onNavigate={closeMenu} onUnreadChange={setNotificationUnread}/>:
             panel==="admin"&&isSuperUser?<div className="space-y-3 text-sm"><p>グループ・開催の管理、削除済みデータの確認は、既存の管理画面から操作できます。</p><button className="min-h-11 w-full rounded-xl border border-zinc-600 p-3" onClick={()=>moveTo("/super-admin")}>管理画面を開く</button></div>:
             panel==="logout"?<div className="space-y-3 text-sm"><p>ログアウトしますか？</p><button disabled={busy} className="min-h-11 w-full rounded-xl bg-red-600 p-3 font-bold text-white" onClick={()=>void logout()}>ログアウトする</button><button disabled={busy} className="min-h-11 w-full rounded-xl border border-zinc-600 p-3" onClick={()=>setPanel("menu")}>戻る</button></div>:
             panel==="practice"?<TutorialDemo key={`${practiceKind}:${practice.join()}`} steps={practice} kind={practiceKind} notice={tutorial.error} onClose={()=>setPanel("help")} onComplete={destination=>void finish(destination)}/>:null}

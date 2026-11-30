@@ -6,16 +6,16 @@ import { useSessionAccount } from "@/components/use-session-account";
 import { Card } from "@/components/ui";
 import { ClubOwnerTransfer } from "@/components/club-owner-transfer";
 import { ProfileLinkRequests } from "@/components/profile-link-requests";
-import { getSupabaseClient } from "@/lib/supabase";
+import { getSupabaseClient, getVerifiedAccountClient } from "@/lib/supabase";
 import { listClubInvitations, type ClubInvitation } from "@/lib/club-invitations";
 
 type NotificationFilter = "すべて" | "未読" | "既読";
 type AppNotification = { id: string; title: string; body: string | null; is_read: boolean; created_at: string; related_owner_transfer_request_id: string | null; related_profile_link_request_id: string | null; related_club_id: string | null; related_join_request_id: string | null; };
 
-type NotificationProps = { onNavigate?: () => void; onUnreadChange?: (count: number) => void };
+type NotificationProps = { onNavigate?: () => void; onUnreadChange?: (count: number, owner: string | null) => void };
 export function NotificationsContent(props: NotificationProps) {
   const account=useSessionAccount();
-  useEffect(()=>{props.onUnreadChange?.(0);},[account.ready,account.id,props.onUnreadChange]);
+  useEffect(()=>{props.onUnreadChange?.(0,account.id);},[account.ready,account.id,props.onUnreadChange]);
   if (!account.ready) return <p role="status">ログイン状態を確認しています...</p>;
   if (!account.id) return <p className="text-sm">ログイン後に通知を確認できます。</p>;
   return <NotificationsForAccount key={account.id} accountId={account.id} {...props}/>;
@@ -39,16 +39,16 @@ function NotificationsForAccount({ accountId, onNavigate, onUnreadChange }: Noti
       if (!mounted) return;
       if (session?.user.id!==accountId) {
         current=false;invalidated=true;
-        setRows([]);setInvitations([]);setInviteError(false);setError("");setLoading(true);onUnreadChange?.(0);
+        setRows([]);setInvitations([]);setInviteError(false);setError("");setLoading(true);onUnreadChange?.(0,null);
       } else if (invalidated) { invalidated=false;setAuthEpoch(n=>n+1); }
     });
     void (async()=>{
       try {
-        const {data:identity,error:identityError}=await s.auth.getUser();
+        const scoped=await getVerifiedAccountClient(accountId);
         if (!current) return;
-        if (identityError || identity.user?.id!==accountId) { setLoading(false);return; }
-        void listClubInvitations(s).then(items=>{if(current)setInvitations(items);}).catch(()=>{if(current)setInviteError(true);});
-        const {data,error:e}=await s.from("notifications").select("id,title,body,is_read,created_at,related_profile_link_request_id,related_club_id,related_join_request_id,related_owner_transfer_request_id").order("created_at", {ascending:false});
+        if (!scoped) { setLoading(false);return; }
+        void listClubInvitations(scoped).then(items=>{if(current)setInvitations(items);}).catch(()=>{if(current)setInviteError(true);});
+        const {data,error:e}=await scoped.from("notifications").select("id,title,body,is_read,created_at,related_profile_link_request_id,related_club_id,related_join_request_id,related_owner_transfer_request_id").eq("target_auth_user_id",accountId).order("created_at", {ascending:false});
         if(!current)return;
         if(e)setError("通知の取得に失敗しました");
         setRows((data??[]) as AppNotification[]);setLoading(false);
@@ -59,21 +59,21 @@ function NotificationsForAccount({ accountId, onNavigate, onUnreadChange }: Noti
   useGroupOriginRestore(accountId,!loading);
 
   const unreadCount = useMemo(() => rows.filter((r) => !r.is_read).length, [rows]);
-  useEffect(()=>{onUnreadChange?.(unreadCount);},[unreadCount,onUnreadChange]);
+  useEffect(()=>{onUnreadChange?.(unreadCount,accountId);},[unreadCount,onUnreadChange,accountId]);
   const visible = useMemo(() => rows.filter((r) => filter === "すべて" ? true : filter === "未読" ? !r.is_read : r.is_read), [rows, filter]);
 
   const markOneRead = async (id: string) => {
-    const s = getSupabaseClient();
+    const s = await getVerifiedAccountClient(accountId);
     if (!s) return;
-    const { error: e } = await s.from("notifications").update({ is_read: true }).eq("id", id).eq("is_read", false);
+    const { error: e } = await s.from("notifications").update({ is_read: true }).eq("target_auth_user_id",accountId).eq("id", id).eq("is_read", false);
     if (e) return setError("既読更新に失敗しました");
     setRows((prev) => prev.map((r) => r.id === id ? { ...r, is_read: true } : r));
   };
 
   const markAllRead = async () => {
-    const s = getSupabaseClient();
+    const s = await getVerifiedAccountClient(accountId);
     if (!s) return;
-    const { error: e } = await s.from("notifications").update({ is_read: true }).eq("is_read", false);
+    const { error: e } = await s.from("notifications").update({ is_read: true }).eq("target_auth_user_id",accountId).eq("is_read", false);
     if (e) return setError("既読更新に失敗しました");
     setRows((prev) => prev.map((r) => ({ ...r, is_read: true })));
   };

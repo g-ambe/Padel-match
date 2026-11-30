@@ -38,6 +38,7 @@ try:
  if os.environ.get('TASK0802_EMAIL') == '1': names_to_run=('email-format.py',)
  if os.environ.get('TASK0802_OPERATIONS') == '1': names_to_run=('auth-check.py','operations.py')
  if os.environ.get('TASK0802_REGISTERED') == '1': names_to_run=('registered-classification.py',)
+ if os.environ.get('TASK0802_RESERVE') == '1': names_to_run=('reserve-preflight.py',)
  for name in names_to_run:run(['python3',str(H/name)])
  print('PASS selected local Auth / Mailpit / PostgREST tests; see omissions')
 finally:

@@ -8,3 +8,5 @@ test('SMTP受諾、明示拒否、DATA後の通信断を区別',async()=>{let s=
 test('メールヘッダ改行・不正な招待参照・非HTTPS originは接続前に拒否',async()=>{for(const c of [{...claim,email:'x@example.test\r\nBcc: evil@example.test'},{...claim,clubName:'名前\nBcc:x'},{...claim,secret:'1'+'a'.repeat(64)}]){let called=false;const result=await sendInvitationSmtp(()=>{called=true;throw Error()},c,'https://example.test','fakepass');assert.equal(result.result,'failed');assert.equal(called,false)}assert.throws(()=>invitationMime(claim,'http://example.test'))});
 
 test("Punycode形式のドメインを受け付け非ASCIIローカル部を拒否",()=>{assert.doesNotThrow(()=>invitationMime({...claim,email:"user@xn--e1afmkfd.xn--p1ai"},"https://example.test"));assert.throws(()=>invitationMime({...claim,email:"利用者@example.test"},"https://example.test"))});
+
+test('配送先ローカル部の大文字・小文字をSMTP envelopeとToで保持',async()=>{const s=mock(), mixed={...claim,email:'First.Last+Tag@xn--e1afmkfd.xn--p1ai'};assert.deepEqual(await sendInvitationSmtp(s.connect,mixed,'https://example.test','fakepass'),{result:'sent',failure:null});assert(s.sent.includes(`RCPT TO:<${mixed.email}>\r\n`));assert(s.sent.some(part=>part.includes(`To: <${mixed.email}>\r\n`)))});

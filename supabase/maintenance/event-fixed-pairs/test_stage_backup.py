@@ -1,0 +1,107 @@
+"""No real connection, credentials or backup artifacts."""
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cloud_backup as b
+import cloud_connection_probe as p
+import stage_backup as s
+
+
+class StageGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.ref = p.PROJECT_REF
+        self.env = patch.dict(os.environ, {}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(setattr,p,"PROJECT_REF",self.ref)
+
+    def test_stage_only_and_no_fallback(self):
+        with patch.dict(os.environ,{"SUPABASE_DB_URL":"fake-production"}):
+            with self.assertRaises(b.BackupError):
+                s.configure("create")
+        os.environ[s.DB_SECRET]="postgresql://postgres.synthetic:fake@aws-1-ap-northeast-1.pooler.supabase.com/postgres"
+        os.environ[s.KEY_SECRET]="synthetic-key"
+        s.configure("create")
+        self.assertEqual(p.PROJECT_REF,s.STAGE)
+        self.assertNotIn(s.DB_SECRET,os.environ)
+        self.assertNotIn(s.KEY_SECRET,os.environ)
+        self.assertEqual(os.environ["PADEL_BACKUP_PASSPHRASE"],"synthetic-key")
+
+    def test_urls(self):
+        p.PROJECT_REF=s.STAGE
+        direct=f"postgresql://postgres:fake@db.{s.STAGE}.supabase.co:5432/postgres?sslmode=disable"
+        pool=f"postgresql://postgres.{s.STAGE}:fake@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres"
+        for url in (direct,pool):
+            self.assertEqual(s.stage_connection(url)["PGSSLMODE"],"verify-full")
+        for url in (direct.replace(s.STAGE,s.PROD),pool.replace(s.STAGE,s.PROD),pool.replace(":5432",":6543"),pool.replace("ap-northeast-1","us-east-1"),direct.replace("supabase.co","example.test"),""):
+            with self.subTest(url=url),self.assertRaises((b.BackupError,p.ProbeError)):
+                s.stage_connection(url)
+
+    def test_history(self):
+        class Snapshot:
+            def query(self, sql):
+                return self.result
+        snapshot=Snapshot()
+        snapshot.result={"count":74,"hash":s.BASELINE,"read_only":"on"}
+        s.verify_history(snapshot)
+        for key,value in (("count",75),("hash","different"),("read_only","off")):
+            with self.subTest(key=key):
+                snapshot.result={"count":74,"hash":s.BASELINE,"read_only":"on",key:value}
+                with self.assertRaises(b.BackupError):
+                    s.verify_history(snapshot)
+
+    def test_archive_and_release_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"backup.tar.gpg").write_bytes(b"synthetic")
+            record={"project_ref":s.STAGE,"server_major":17,"sha256":hashlib.sha256(b"synthetic").hexdigest()}
+            (root/"record.json").write_text(json.dumps(record))
+            self.assertEqual(s.check_archive(root),record)
+            release={"draft":True,"tag_name":s.TAG+"1-1","body":"test\n\n"+json.dumps(record)}
+            self.assertEqual(s.release_record(release),record)
+            for bad in ({**release,"draft":False},{**release,"tag_name":"db-backup-1-1"},{**release,"body":"test\n\n"+json.dumps({**record,"project_ref":s.PROD})}):
+                with self.assertRaises(b.BackupError):
+                    s.release_record(bad)
+            (root/"record.json").write_text(json.dumps({**record,"project_ref":s.PROD}))
+            with self.assertRaises(b.BackupError):
+                s.check_archive(root)
+            (root/"record.json").write_text(json.dumps(record))
+            (root/"backup.tar.gpg").write_bytes(b"tampered")
+            with self.assertRaises(b.BackupError):
+                s.check_archive(root)
+
+    def test_restore_directory_must_be_private_and_empty_of_other_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for name in ("backup.tar.gpg","record.json"):
+                (root/name).write_bytes(b"fake")
+            s.validate_restore_root(root)
+            (root/"unrelated.txt").write_text("do not delete")
+            with self.assertRaises(b.BackupError):
+                s.validate_restore_root(root)
+            self.assertTrue((root/"unrelated.txt").exists())
+            (root/"unrelated.txt").unlink()
+            (root/"record.json").unlink()
+            (root/"record.json").symlink_to(root/"backup.tar.gpg")
+            with self.assertRaises(b.BackupError):
+                s.validate_restore_root(root)
+
+
+    def test_cleanup_retains_ciphertext_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for name in ("backup.tar.gpg","record.json","backup.tar"):
+                (root/name).write_bytes(b"fake")
+            (root/"files").mkdir()
+            (root/"files"/"data.sql").write_text("fake")
+            s.remove_plaintext(root,{"backup.tar.gpg","record.json"})
+            self.assertEqual({x.name for x in root.iterdir()},{"backup.tar.gpg","record.json"})
+
+
+if __name__=="__main__":
+    unittest.main()

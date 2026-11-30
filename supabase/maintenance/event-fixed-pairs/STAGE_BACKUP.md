@@ -1,0 +1,16 @@
+# S0 Stage専用バックアップ（未実行・検証候補）
+
+対象は padel-hub-staging (zzjwpresqkefnyjyisgd)、Issue #262 / Draft PR #273。既存本番用 Python は変更しない。stage_backup.py は別プロセスの中だけで既存エンジンの対象refを固定し、Stage専用入力を内部変数に移す。本番用の環境変数が存在すれば停止する。Stageの74履歴・MD5 02059ebfb06f8133732dbacf26716d67 を取得と同一スナップショットで照合。差異を自動承認しない。接続先は東京regionのSession pooler 5432とStage username、またはStage direct hostのみ。DashboardのConnectとCA配布元/指紋（既存固定SHA）を実行前に照合し、不一致は停止する。
+
+## 実行前の手動準備（別途承認）
+GitHub Environment stage-backup を作成し、対象branch task-08-02/club-invitations だけのdeployment branch制限を設定。Environment secrets PADEL_STAGE_BACKUP_DB_URL と PADEL_STAGE_BACKUP_PASSPHRASE（32文字以上のランダム値・別保管）を安全な画面で登録。Productionの秘密値は流用しない。Environmentの利用/branch制限が利用できない場合はGitHub実行せずローカル方式にする。Repo/Actions費用とDraft Releaseの非公開保管を確認。実行前にHEAD・変更差分・環境・CA・復旧範囲・費用の承認を得る。
+
+既存Actions「クラウドDBバックアップ・隔離復元」から対象branchを選び、stage_confirm に padel-hub-staging を指定。main/空欄は従来の本番用動作なので絶対に選ばない。UIがbranchの入力を表示しない場合は gh workflow run cloud-db-backup.yml --ref task-08-02/club-invitations -f stage_confirm=padel-hub-staging の可否を確認し、失敗なら起動せず停止。mainへマージして起動可能にする必要はない。Stage jobだけが走ることを確認。実行中に不明なエラーが出たら再実行せず調査。
+
+## 検証と保全
+backup jobで暗号化アーカイブのみ stage-db-backup-* のDraft Releaseへ保管。別jobでrelease/tag/ref/外部SHA/内部SHAを照合し、既存エンジンのnetworkなしPG17へ復元、行/値/権限/定義/role/FKを照合する。restoreは毎回ランダムな専用コンテナ名を使用し、終了時に同名projectのコンテナ/volume/networkのみ清掃、平文を消去。GitHubへ平文や秘密情報を送らない。認証行は暗号化対象の一部でありIssue/ログに公開しない。Vault、外部R2/Storage実体、平台設定など既存エンジン除外項目は保全対象外。DB復元確認はクラウド環境の完全復旧保証ではない。
+
+ローカル代替: 使い捨てLinux/WSL、Docker、GPG、Python 3.12+、既存エンジンの固定CLIを用意。repo外の新規権限限定一時ディレクトリにRUNNER_TEMP・PADEL_BACKUP_WORKDIR、PADEL_BACKUP_CA_FILE、SUPABASE_BINを設定。Stage用URLと暗号鍵をシェル履歴に残さず設定し readiness / prepare-ca / install-cli / create を実行（準備コマンドには秘密を渡さない）。backup.tar.gpg と record.json を別の新規権限限定repo外ディレクトリにコピーし、独立した使い捨て環境で暗号鍵だけを設定して restore。verify-fullを緩めない。復元作業ディレクトリは所有者限定（0700）、通常ファイルの archive と record の2個だけを入れる。復元後 verification.json と record.json のref・SHA・true判定を確認し、暗号化保管・復元証跡のみを記録。古い平文が残る失敗時は安全に削除する。実行は別承認後のみ。
+
+## 状態
+実装候補。実Stage接続・バックアップ・実復元・Secrets設定・Actions起動は未実施。合成ガード試験と実Docker復元試験を区別する。既存本番用処理・本番用Secrets・招待SQL・アプリは不変。正式Stage適用は同一バックアップ復元成功後に別途判断。

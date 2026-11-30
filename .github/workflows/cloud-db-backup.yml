@@ -4,6 +4,12 @@ on:
   pull_request:
     types: [labeled]
   workflow_dispatch:
+    inputs:
+      stage_confirm:
+        description: 'Stage only: type padel-hub-staging; leave empty for existing main backup'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: padel-database-backup
@@ -20,7 +26,7 @@ jobs:
        github.event.label.name == 'クラウドDBバックアップ検証' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.head.ref == 'codex/event-fixed-pairs') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.stage_confirm == '') ||
       (github.event_name == 'pull_request' &&
        github.event.pull_request.number == 210 &&
        github.event.label.name == '210最新バックアップ' &&
@@ -122,3 +128,87 @@ jobs:
           BACKUP_RELEASE_ID: ${{ needs.backup.outputs.release_id }}
           PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-db-restore
         run: python3 -B supabase/maintenance/event-fixed-pairs/cloud_backup.py mark
+
+  stage_backup:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      inputs.stage_confirm == 'padel-hub-staging'
+    environment: stage-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.store.outputs.release_id }}
+      asset_id: ${{ steps.store.outputs.asset_id }}
+      sha256: ${{ steps.store.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Stage専用ガードの合成試験
+        run: python3 -B -m unittest discover -s supabase/maintenance/event-fixed-pairs -p test_stage_backup.py
+      - name: Stage専用認証情報の事前確認
+        env:
+          PADEL_STAGE_BACKUP_DB_URL: ${{ secrets.PADEL_STAGE_BACKUP_DB_URL }}
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py readiness
+      - name: 固定CLIと公式CAの準備
+        env:
+          PADEL_BACKUP_CA_FILE: ${{ runner.temp }}/padel-stage-ca.crt
+        run: |
+          python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py install-cli
+          python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py prepare-ca
+      - name: Stageの暗号化バックアップ
+        env:
+          PADEL_STAGE_BACKUP_DB_URL: ${{ secrets.PADEL_STAGE_BACKUP_DB_URL }}
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+          PADEL_BACKUP_CA_FILE: ${{ runner.temp }}/padel-stage-ca.crt
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-backup
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py create
+      - name: Stage暗号化ファイルのみ保管
+        id: store
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-backup
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py publish
+
+  stage_restore:
+    needs: stage_backup
+    environment: stage-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Stage暗号化ファイルの再取得
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_RELEASE_ID: ${{ needs.stage_backup.outputs.release_id }}
+          BACKUP_ASSET_ID: ${{ needs.stage_backup.outputs.asset_id }}
+          BACKUP_SHA256: ${{ needs.stage_backup.outputs.sha256 }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-restore
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py download
+      - name: 固定CLIの準備
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py install-cli
+      - name: 隔離DBへ復元・厳格照合
+        env:
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-restore
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py restore
+      - name: Stageの復元状態を記録
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_RELEASE_ID: ${{ needs.stage_backup.outputs.release_id }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-restore
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py mark

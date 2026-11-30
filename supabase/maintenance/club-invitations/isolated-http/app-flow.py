@@ -36,6 +36,22 @@ bind_same={'p_operation_id':str(uuid.uuid4()),**link_same,'p_consent':True,'p_ac
 status,bound=http(R,'/rpc/rebind_club_invite',bind_same,session['access_token']);assert status==200 and bound.get('status')=='rebound',(status,bound)
 status,replay=http(R,'/rpc/rebind_club_invite',bind_same,session['access_token']);assert status==200 and replay.get('status')=='rebound',(status,replay)
 status,stale=http(R,'/rpc/preview_club_invite_rebind',link_same,session['access_token']);assert status==200 and stale.get('status')=='not_found',(status,stale)
+# Invalid review tokens for a real target must not wait for the shared lock.
+status,view=http(R,'/rpc/preview_my_club_invite',{'p_invite':sent['invite'],'p_generation':sent['generation']},session['access_token']);assert status==200 and view.get('status')=='ok',(status,view)
+invalid_accept={'p_invite':sent['invite'],'p_generation':sent['generation'],'p_operation_id':str(uuid.uuid4()),'p_review_token':'wrong-token','p_expected_club_display_name':view.get('group_display_name_current'),'p_expected_visibility':view['group_visibility'],'p_club_display_name':'本人','p_public_confirmation':False,'p_inheritance_consent':True}
+invalid_bind={**bind_same,'p_account_review_token':'0'*64}
+locker=subprocess.Popen(['docker','--host=unix:///var/run/docker.sock','exec','-e','PGAPPNAME=task0802_prelock',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-c',"BEGIN; SELECT profile_link_private.serialize_operations(); SELECT pg_sleep(6); COMMIT;"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+try:
+ for _ in range(60):
+  q=subprocess.run(['docker','--host=unix:///var/run/docker.sock','exec',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-c',"SELECT count(*) FROM pg_stat_activity WHERE application_name='task0802_prelock' AND wait_event='PgSleep'"],capture_output=True,text=True)
+  if q.stdout.strip()=='1':break
+  time.sleep(.1)
+ else:raise AssertionError('shared lock fixture not ready')
+ for path,payload in [('/rpc/rebind_club_invite',invalid_bind),('/rpc/accept_my_club_invite',invalid_accept)]:
+  start=time.monotonic();status,denied=http(R,path,payload,session['access_token']);elapsed=time.monotonic()-start
+  assert status==200 and denied.get('status')=='not_found' and elapsed<2,(path,status,elapsed,denied)
+finally:locker.wait(timeout=10)
+print('PASS invalid rebind and acceptance tokens avoid held shared lock',flush=True)
 result=node({'mode':'accept','token':session['access_token'],'other':out_token,'invite':sent['invite'],'operation':str(uuid.uuid4())});assert result['status']=='approved'
 print('PASS app wrappers: local Auth/PostgREST, mock delivery once, wrong recipient denial, consent and approval',flush=True)
 

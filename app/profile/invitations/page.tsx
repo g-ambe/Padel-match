@@ -16,7 +16,7 @@ export default function InvitationsPage() {
   const [items,setItems]=useState<ClubInvitation[]>([]),[drafts,setDrafts]=useState<Record<string,Draft>>({});
   const draftsRef=useRef(drafts);draftsRef.current=drafts;
   const [loading,setLoading]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(""),[boundMessage,setBoundMessage]=useState(false);
-  useEffect(()=>setBoundMessage(new URLSearchParams(window.location.search).get("bound")==="1"),[]);
+  useEffect(()=>{const p=new URLSearchParams(window.location.search);setBoundMessage(p.get("bound")==="1"&&items.some(i=>i.invite_id===p.get("invite")&&i.rebound));},[items]);
   const load=useCallback(async()=>{
     const s=getSupabaseClient();if(!s||!account.id)return;
     const g=++generation.current;setLoading(true);setError("");

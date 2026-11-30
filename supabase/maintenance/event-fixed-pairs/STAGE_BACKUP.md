@@ -5,7 +5,7 @@
 ## 実行前の手動準備（別途承認）
 GitHub Environment stage-backup を作成し、対象branch task-08-02/club-invitations だけのdeployment branch制限を設定。Environment secrets PADEL_STAGE_BACKUP_DB_URL と PADEL_STAGE_BACKUP_PASSPHRASE（32文字以上のランダム値・別保管）を安全な画面で登録。Productionの秘密値は流用しない。Environmentの利用/branch制限が利用できない場合はGitHub実行せずローカル方式にする。Repo/Actions費用とDraft Releaseの非公開保管を確認。実行前にHEAD・変更差分・環境・CA・復旧範囲・費用の承認を得る。
 
-既存Actions「クラウドDBバックアップ・隔離復元」から対象branchを選び、stage_confirm に padel-hub-staging を指定。main/空欄は従来の本番用動作なので絶対に選ばない。UIがbranchの入力を表示しない場合は gh workflow run cloud-db-backup.yml --ref task-08-02/club-invitations -f stage_confirm=padel-hub-staging の可否を確認し、失敗なら起動せず停止。mainへマージして起動可能にする必要はない。Stage jobだけが走ることを確認。実行中に不明なエラーが出たら再実行せず調査。
+既存Actions「クラウドDBバックアップ・隔離復元」から対象branchを選び、stage_confirm に padel-hub-staging を指定。main/空欄は従来の本番用動作なので絶対に選ばない。UIがbranchの入力を表示しない場合は gh workflow run cloud-db-backup.yml --ref task-08-02/club-invitations -f stage_confirm=padel-hub-staging の可否を確認し、失敗なら起動せず停止。mainへマージして起動可能にする必要はない。Stage専用の秘密情報なし合成試験 job と Stage backup/restore job だけが走ることを確認。合成試験が失敗した場合は Stage backup job は実行されない。実行中に不明なエラーが出たら再実行せず調査。
 
 ## 検証と保全
 backup jobで暗号化アーカイブのみ stage-db-backup-* のDraft Releaseへ保管。別jobでrelease/tag/ref/外部SHA/内部SHAを照合し、既存エンジンのnetworkなしPG17へ復元、行/値/権限/定義/role/FKを照合する。restoreは毎回ランダムな専用コンテナ名を使用し、終了時に同名projectのコンテナ/volume/networkのみ清掃、平文を消去。GitHubへ平文や秘密情報を送らない。認証行は暗号化対象の一部でありIssue/ログに公開しない。Vault、外部R2/Storage実体、平台設定など既存エンジン除外項目は保全対象外。DB復元確認はクラウド環境の完全復旧保証ではない。
@@ -14,3 +14,6 @@ backup jobで暗号化アーカイブのみ stage-db-backup-* のDraft Release�
 
 ## 状態
 実装候補。実Stage接続・バックアップ・実復元・Secrets設定・Actions起動は未実施。合成ガード試験と実Docker復元試験を区別する。既存本番用処理・本番用Secrets・招待SQL・アプリは不変。正式Stage適用は同一バックアップ復元成功後に別途判断。
+
+## 合成CI（実Secrets登録前）
+PR #273の更新時は `stage_isolated_checks` のみ起動する。既存probe・backupの単体試験、Stage guard、実PG17の架空データからStage adapter→同一snapshot→CLI/pg_dump→GPG→別のnetworkなしPG17復元→厳密照合・清掃を確認。接続/TLSは合成source用に差し替え、本番/Stageへの通信なし。加えて実Supabase CLIによる隔離DB起動・外向き通信遮断・清掃を別試験する。PR用jobにSecrets/Environment/書込権限なし。実クラウドの復元結果とは区別する。コンテナ削除は `docker rm -f -v` で匿名volumeも削除し、専用project名に紐づく残留を検査する。検証失敗時にはDraft Releaseを未完了と記録し、成功扱いしない。

@@ -92,6 +92,13 @@ class StageGuardTests(unittest.TestCase):
                 s.validate_restore_root(root)
 
 
+    def test_cleanup_removes_anonymous_volumes_with_containers(self):
+        project="synthetic_project"
+        name="supabase_db_"+project
+        with patch.object(s,"project_objects",side_effect=[[name],[],[],[],[],[]]), patch.object(b,"run") as runner:
+            s.cleanup(project)
+        self.assertEqual(runner.call_args.args[0][-4:],["rm","-f","-v",name])
+
     def test_cleanup_retains_ciphertext_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

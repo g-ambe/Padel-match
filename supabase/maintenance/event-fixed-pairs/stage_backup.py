@@ -28,6 +28,7 @@ def configure(action):
     db = os.environ.pop(DB_SECRET, "")
     key = os.environ.pop(KEY_SECRET, "")
     p.PROJECT_REF = STAGE
+    # Stage credentials are consumed only by the actions that need them.
     if action in ("create", "readiness"):
         os.environ["SUPABASE_DB_URL"] = db
     if action in ("create", "readiness", "restore"):
@@ -150,7 +151,7 @@ def project_objects(kind, project):
 
 
 def cleanup(project):
-    for kind, args in (("container", ["rm","-f"]), ("volume", ["volume","rm"]), ("network", ["network","rm"])):
+    for kind, args in (("container", ["rm","-f","-v"]), ("volume", ["volume","rm"]), ("network", ["network","rm"])):
         names = project_objects(kind, project)
         if names:
             b.run(b.DOCKER+args+names, phase="stage_restore_cleanup_failed", env=b.clean_env())
@@ -203,7 +204,9 @@ def mark():
     status = "成功（件数・値・RLS・権限・定義照合）" if success else "未完了・失敗"
     body = re.sub(r"復元確認：[^\n]*", "復元確認："+status, release["body"], count=1)
     b.api("/releases/"+str(rid), "PATCH", {"body":body,"draft":True,"name":"Stage DBバックアップ（非公開・"+status+"）"})
-    return {"stage_restore_verified":success, "draft":True}
+    if not success:
+        raise b.BackupError("stage_restore_not_verified")
+    return {"stage_restore_verified":True, "draft":True}
 
 
 def main():

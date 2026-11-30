@@ -47,6 +47,9 @@ after_functions=functions_snapshot()
 assert all(after_functions.get(k)==v for k,v in before_functions.items() if k!=legacy_signature),'unrelated existing function definition or ACL changed'
 assert after_functions.get(legacy_signature)!=before_functions[legacy_signature]
 assert val("SELECT coalesce(proacl::text,'NULL')||'|'||proowner::text FROM pg_proc WHERE oid='public.find_profile_link_account(uuid,text)'::regprocedure")==before_legacy_acl
+assert val("SELECT prosecdef AND proconfig IS NOT NULL AND EXISTS(SELECT 1 FROM unnest(proconfig) x WHERE x LIKE 'search_path=%') AND position('club_invite_private' in pg_get_functiondef(oid))=0 FROM pg_proc WHERE oid='public.find_profile_link_account(uuid,text)'::regprocedure")=='t'
+assert val("SELECT unnest(proconfig) FROM pg_proc WHERE oid='public.find_profile_link_account(uuid,text)'::regprocedure") == 'search_path=""'
+
 print('PASS legacy lookup deliberately hardened with original owner/ACL; other existing function definitions unchanged',flush=True)
 result=val("SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='club_invite_private' AND c.relkind='r')||'|'||(SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='club_invite_private')||'|'||(SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname=ANY(ARRAY['check_club_invite_account','consume_club_invite_lookup','reserve_club_invite_send','reserve_club_invite_resend','claim_club_invite_send','finalize_club_invite_send','cancel_club_invite','get_club_invite_status','list_my_club_invites','preview_my_club_invite','preview_club_invite_rebind','rebind_club_invite','accept_my_club_invite','reject_my_club_invite']))")
 assert result=='6|37|14',result

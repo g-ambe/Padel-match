@@ -494,11 +494,19 @@ BEGIN
  RETURN v;
 END $$;
 
+-- Match ECMAScript String.trim for invitation inputs only. Account normalization
+-- and stored identity comparison remain unchanged.
+CREATE FUNCTION club_invite_private.trim_invite_email(p_email text)
+RETURNS text LANGUAGE sql IMMUTABLE SET search_path='' AS $$
+ SELECT pg_catalog.btrim(p_email, pg_catalog.chr(9)||pg_catalog.chr(10)||pg_catalog.chr(11)||pg_catalog.chr(12)||pg_catalog.chr(13)||pg_catalog.chr(32)||U&'\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000\FEFF')
+$$;
+
 -- Transport validation is separate from existing account normalization.
 CREATE FUNCTION club_invite_private.supported_delivery_email(p_email text)
 RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path='' AS $$
- SELECT coalesce(octet_length(p_email)<=254 AND length(split_part(p_email,'@',1))<=64
- AND p_email ~ $mail$^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+([.][A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?[.])+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$mail$,false)
+ SELECT coalesce(octet_length(p_email)=char_length(p_email) AND octet_length(p_email)<=254
+ AND length(split_part(p_email,'@',1))<=64
+ AND p_email COLLATE "C" ~ $mail$^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+([.][A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?[.])+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$mail$,false)
 $$;
 
 CREATE FUNCTION club_invite_private.key_bytes(p_purpose text)
@@ -757,12 +765,12 @@ BEGIN
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_now:=clock_timestamp();
  -- Unsupported transport formats are rejected before consuming a lookup or send quota.
- IF NOT club_invite_private.supported_delivery_email(club_invite_private.normalize_email(p_email))
+ IF NOT club_invite_private.supported_delivery_email(club_invite_private.trim_invite_email(p_email))
  THEN RETURN jsonb_build_object('status','invalid'); END IF;
  IF NOT club_invite_private.take_lookup(v_actor,v_now)
  THEN RETURN jsonb_build_object('status','lookup_limit'); END IF;
  BEGIN
- v_email:=club_invite_private.normalize_email(p_email);
+ v_email:=club_invite_private.normalize_email(club_invite_private.trim_invite_email(p_email));
  IF v_email IS NULL THEN RETURN jsonb_build_object('status','invalid'); END IF;
  -- Settle elapsed invitations before issuing a new check ticket.
  PERFORM club_invite_private.settle_stale();
@@ -803,6 +811,9 @@ BEGIN
  IF v_actor IS NULL OR p_operation_id IS NULL OR p_confirm_registered IS NOT TRUE
     OR NOT club_invite_private.manager_ok(v_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ -- Validate the supplied original before normalization, including ticket replay.
+ IF NOT club_invite_private.supported_delivery_email(club_invite_private.trim_invite_email(p_email))
+ THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_hash:=club_invite_private.secret_hash(p_ticket);
  IF v_hash IS NULL THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
@@ -813,11 +824,11 @@ BEGIN
  IF NOT FOUND OR v_t.account_kind<>'registered'
    OR NOT club_invite_private.manager_ok(v_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
- v_mail_digest:=club_invite_private.email_hmac(p_email);
+ v_mail_digest:=club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email));
  IF v_mail_digest IS NULL OR v_mail_digest IS DISTINCT FROM v_t.email_digest
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  SELECT a.account_kind,a.target_auth_id INTO v_kind,v_target
-   FROM club_invite_private.classify_account(p_email) a;
+   FROM club_invite_private.classify_account(club_invite_private.trim_invite_email(p_email)) a;
  IF v_kind IS DISTINCT FROM 'registered' OR v_target IS DISTINCT FROM v_t.target_auth_id
    OR v_target=v_actor
  THEN RETURN jsonb_build_object('status','conflict'); END IF;
@@ -929,9 +940,9 @@ BEGIN
  v_now:=clock_timestamp();
  IF NOT club_invite_private.manager_ok(p_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
- v_email:=club_invite_private.normalize_email(p_email);
+ IF NOT club_invite_private.supported_delivery_email(club_invite_private.trim_invite_email(p_email)) THEN RETURN jsonb_build_object('status','invalid'); END IF;
+ v_email:=club_invite_private.normalize_email(club_invite_private.trim_invite_email(p_email));
  v_ticket_hash:=club_invite_private.secret_hash(p_ticket);
- IF NOT club_invite_private.supported_delivery_email(v_email) THEN RETURN jsonb_build_object('status','invalid'); END IF;
  IF v_email IS NULL OR v_ticket_hash IS NULL THEN RETURN jsonb_build_object('status','invalid'); END IF;
  v_digest:=club_invite_private.email_hmac(v_email);
  SELECT * INTO v_t FROM club_invite_private.lookup_tickets

@@ -6,19 +6,20 @@ exec((H/'unregistered.py').read_text().split("status,d=http(R,'/rpc/reserve_club
 def db(sql):
  r=subprocess.run(['docker','--host=unix:///var/run/docker.sock','exec','-i',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-v','ON_ERROR_STOP=1','-f','-'],input=sql,text=True,capture_output=True);assert r.returncode==0,r.stderr;return r.stdout.strip()
 valid=['a@example.com','First.Last+tag@example.co.jp','user@xn--e1afmkfd.xn--p1ai']
-invalid=['利用者@example.com','a@例え.jp','a..b@example.com','.a@example.com','a@example..com','a@-test.com','a@test-.com','a@localhost','a b@example.com','a'*65+'@example.com','a@'+'x'*64+'.com']
+invalid=['K@example.com','İ@example.com','利用者@example.com','a@例え.jp','a..b@example.com','.a@example.com','a@example..com','a@-test.com','a@test-.com','a@localhost','a b@example.com','a'*65+'@example.com','a@'+'x'*64+'.com']
 for address in valid+invalid:
  quoted=address.replace("'","''");result=db("SELECT club_invite_private.supported_delivery_email('%s')"%quoted)
  assert result==('t' if address in valid else 'f'),(address,result)
 assert db("SELECT club_invite_private.normalize_email('利用者@example.com')")=='利用者@example.com'
-before=db("SELECT (SELECT count(*) FROM club_invite_private.lookup_limits)||'|'||(SELECT count(*) FROM club_invite_private.send_attempts)")
+before=db("SELECT (SELECT coalesce(sum(cardinality(accepted_at)),0) FROM club_invite_private.lookup_limits)||'|'||(SELECT count(*) FROM club_invite_private.send_attempts)")
 for address in invalid:
  status,result=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':member,'p_email':address},mgr_token);assert status==200 and result.get('status')=='invalid',(status,result)
-assert db("SELECT (SELECT count(*) FROM club_invite_private.lookup_limits)||'|'||(SELECT count(*) FROM club_invite_private.send_attempts)")==before
-bad=dict(args,p_email='利用者@example.com');status,result=http(R,'/rpc/reserve_club_invite_send',bad,service);assert status==200 and result.get('status')=='invalid',(status,result)
+assert db("SELECT (SELECT coalesce(sum(cardinality(accepted_at)),0) FROM club_invite_private.lookup_limits)||'|'||(SELECT count(*) FROM club_invite_private.send_attempts)")==before
+for raw in ['利用者@example.com','K@example.com','İ@example.com']:
+ bad=dict(args,p_email=raw);status,result=http(R,'/rpc/reserve_club_invite_send',bad,service);assert status==200 and result.get('status')=='invalid',(status,result)
 assert db('SELECT count(*) FROM club_invite_private.send_attempts')=='0'
-puny='user@xn--e1afmkfd.xn--p1ai';status,result=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':member,'p_email':puny},mgr_token);assert status==200 and result.get('status')=='signup_required',(status,result)
-request=dict(args,p_email=puny,p_ticket=result['ticket'],p_operation_id=str(uuid.uuid4()));status,result=http(R,'/rpc/reserve_club_invite_send',request,service);assert status==200 and result.get('status')=='reserved',(status,result)
+puny='user@xn--e1afmkfd.xn--p1ai';padded='\u00a0 \tUSER@XN--E1AFMKFD.XN--P1AI\n\ufeff';status,result=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':member,'p_email':padded},mgr_token);assert status==200 and result.get('status')=='signup_required',(status,result)
+request=dict(args,p_email=padded,p_ticket=result['ticket'],p_operation_id=str(uuid.uuid4()));status,result=http(R,'/rpc/reserve_club_invite_send',request,service);assert status==200 and result.get('status')=='reserved',(status,result)
 status,result=http(R,'/rpc/claim_club_invite_send',{'p_operation_id':request['p_operation_id']},service);assert status==200 and result.get('status')=='claimed' and result.get('email')==puny
 # Supported Punycode resend retains the existing generation/claim flow.
 invite_id=db("SELECT id::text FROM club_invite_private.invitations WHERE member_id='%s' ORDER BY created_at DESC LIMIT 1"%member)
@@ -35,4 +36,30 @@ resend.update(p_generation=2,p_operation_id=str(uuid.uuid4()))
 status,result=http(R,'/rpc/reserve_club_invite_resend',resend,service);assert status==200 and result.get('status')!='reserved',(status,result)
 assert db('SELECT count(*) FROM club_invite_private.send_attempts')==count
 uid=signup(puny);confirm(puny);status,session=login(puny);assert status==200 and session.get('access_token')
+# A pre-existing ticket contains only a normalized digest, so its original text
+# cannot be recovered. Reject a non-ASCII consume even with a valid ASCII ticket,
+# then verify the same ticket remains usable with explicit supported input.
+link_member='40000000-0000-4000-8000-000000000067';link_source='20000000-0000-4000-8000-000000000067'
+db("INSERT INTO public.player_profiles(id,display_name) VALUES('%s','仮連携'); INSERT INTO public.club_members(id,club_id,player_profile_id,role) VALUES('%s','%s','%s','member');"%(link_source,link_member,club,link_source))
+status,ticket=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':link_member,'p_email':'  RECIPIENT-0802@example.test  '},mgr_token);assert status==200 and ticket.get('status')=='registered',(status,ticket.get('status'))
+consume={'p_club':club,'p_member':link_member,'p_email':'recİpient-0802@example.test','p_ticket':ticket['ticket'],'p_operation_id':str(uuid.uuid4()),'p_confirm_registered':True}
+before_links=db('SELECT count(*) FROM public.player_profile_link_requests')
+status,denied=http(R,'/rpc/consume_club_invite_lookup',consume,mgr_token);assert status==200 and denied.get('status')!='requested',(status,denied)
+assert db('SELECT count(*) FROM public.player_profile_link_requests')==before_links
+consume['p_email']='  RECIPIENT-0802@example.test  '
+status,accepted=http(R,'/rpc/consume_club_invite_lookup',consume,mgr_token);assert status==200 and accepted.get('status')=='requested',(status,accepted.get('status'))
+print('PASS existing registered ticket rejects non-ASCII original without consuming, ASCII case and outer spaces link correctly',flush=True)
+# A previously issued ticket can be replayed only with a currently acceptable
+# original; the normalized digest itself cannot prove the historical original.
+reserve_member='40000000-0000-4000-8000-000000000066';reserve_source='20000000-0000-4000-8000-000000000066'
+db("INSERT INTO public.player_profiles(id,display_name) VALUES('%s','仮予約'); INSERT INTO public.club_members(id,club_id,player_profile_id,role) VALUES('%s','%s','%s','member');"%(reserve_source,reserve_member,club,reserve_source))
+status,old_ticket=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':reserve_member,'p_email':'k@example.com'},mgr_token);assert status==200 and old_ticket.get('status')=='signup_required'
+old_request={'p_actor':mgr,'p_club':club,'p_member':reserve_member,'p_operation_id':str(uuid.uuid4()),'p_ticket':old_ticket['ticket'],'p_email':'K@example.com'}
+count=db('SELECT count(*) FROM club_invite_private.send_attempts');status,denied=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and denied.get('status')=='invalid'
+assert db('SELECT count(*) FROM club_invite_private.send_attempts')==count
+old_request['p_email']=' K@EXAMPLE.COM '
+status,accepted=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and accepted.get('status')=='reserved',(status,accepted.get('status'))
+status,replay=http(R,'/rpc/reserve_club_invite_send',old_request,service);assert status==200 and replay.get('operation_id')==old_request['p_operation_id']
+print('PASS existing ticket rejects Unicode original before quota and accepts supported ASCII case/space replay',flush=True)
+
 print('PASS ASCII/Punycode, malformed rejection before lookup/send quota, existing normalization, Punycode reservation/claim, supported Punycode resend, legacy unsupported resend denial and local Auth signup/login',flush=True)

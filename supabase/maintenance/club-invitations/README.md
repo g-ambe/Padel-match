@@ -215,3 +215,7 @@ Issue #262 comment 7269644353に沿う候補。未束縛のメール招待はア
 候補SHA: 04 `9ea87f95d9df640110e764227f94ce148b4333fdae8ec42dc7cde9fbd0393a3e`、05 `19487da01f5a1f9a6cf7011a9ece43f7f0243541065b9652ef4cb9b924219e70`、09 `a5afaa1fb3d822cc23942f7b2aabfe82090ace4fc062dd665626775352b2adfa`。
 
 最新の候補SHA・限定検証・登録済みメール検索の未解決事項は `12_invitation_flow_wip_evidence.md` を参照。DBゲート／配送・匿名OFF、Draft、正式Stage・本番NO-GO。
+
+### 2026-11-30 登録済みメール検索（作業途中）
+
+Issue #262 comment 7270527905で、大小文字非区別の完全一致と特殊な大小文字区別サーバーの残存リスクが承認された。候補の表示名・識別表示の提示、確認未完了の新規招待拒否、登録済み宛のグループメール予約・claim拒否を実装中。旧 `find_profile_link_account` のLIMIT 1と旧画面の重複、および本変更の隔離試験は未解決。配送・匿名OFF、DBゲートOFF、Draft、本番・Stage NO-GOを維持する。

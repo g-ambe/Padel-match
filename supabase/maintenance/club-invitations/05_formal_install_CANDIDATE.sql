@@ -789,7 +789,7 @@ DECLARE v_id uuid; v_confirmed boolean; v_count integer; v_usable boolean;
         v_email text:=club_invite_private.normalize_email(p_email);
 BEGIN
  IF v_email IS NULL THEN RETURN QUERY SELECT 'conflict'::text,NULL::uuid; RETURN; END IF;
- SELECT count(*) INTO v_count FROM auth.users u WHERE lower(u.email)=v_email;
+ SELECT count(*) INTO v_count FROM auth.users u WHERE club_invite_private.normalize_email(u.email)=v_email;
  IF v_count>1 THEN RETURN QUERY SELECT 'conflict'::text,NULL::uuid; RETURN; END IF;
  IF v_count=0 THEN RETURN QUERY SELECT 'signup_required'::text,NULL::uuid; RETURN; END IF;
  BEGIN
@@ -797,7 +797,7 @@ BEGIN
    NOT coalesce(u.is_anonymous,false) AND u.deleted_at IS NULL
     AND (u.banned_until IS NULL OR u.banned_until<=clock_timestamp())
   INTO STRICT v_id,v_confirmed,v_usable
-  FROM auth.users u WHERE lower(u.email)=v_email FOR SHARE;
+  FROM auth.users u WHERE club_invite_private.normalize_email(u.email)=v_email FOR SHARE;
  EXCEPTION WHEN no_data_found OR too_many_rows THEN
   RETURN QUERY SELECT 'conflict'::text,NULL::uuid; RETURN;
  END;
@@ -808,7 +808,9 @@ BEGIN
   END IF;
   RETURN QUERY SELECT 'registered'::text,v_id;
  ELSE
-  RETURN QUERY SELECT 'signup_required'::text,NULL::uuid;
+  -- Existing but unconfirmed accounts are not eligible for new invitations.
+  -- A previously issued invitation may still use the separate Auth resend.
+  RETURN QUERY SELECT 'unconfirmed'::text,NULL::uuid;
  END IF;
 END $$;
 
@@ -894,6 +896,11 @@ BEGIN
     v_source,v_target,v_digest,club_invite_private.request_fingerprint(jsonb_build_array(
       'delivery-address-v1',club_invite_private.trim_invite_email(p_email))),
     clock_timestamp()+interval '5 minutes',v_kind);
+  IF v_kind='registered' THEN
+   RETURN jsonb_build_object('status',v_kind,'ticket',v_secret,
+    'candidate_name',(SELECT coalesce(nullif(btrim(p.display_name),''),'表示名未設定') FROM public.profiles p WHERE p.id=v_target),
+    'candidate_identifier','アカウント '||left(v_target::text,8));
+  END IF;
   RETURN jsonb_build_object('status',v_kind,'ticket',v_secret);
  EXCEPTION WHEN OTHERS THEN
   RETURN jsonb_build_object('status','unavailable');
@@ -1220,7 +1227,7 @@ BEGIN
  v_email:=club_invite_private.decrypt_email(v_i.email_ciphertext,v_i.email_digest);
  IF NOT club_invite_private.supported_delivery_email(v_email) THEN RETURN jsonb_build_object('status','not_found'); END IF;
  SELECT account_kind INTO v_class FROM club_invite_private.classify_account(v_email);
- IF v_class IS NULL OR v_class='conflict' THEN RETURN jsonb_build_object('status','conflict'); END IF;
+ IF v_class IS NULL OR v_class='conflict' OR (p_kind='group_invite' AND v_class='registered') THEN RETURN jsonb_build_object('status','conflict'); END IF;
  IF p_kind='auth_confirmation' AND NOT club_invite_private.auth_resend_ok(v_email)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_now:=clock_timestamp();
@@ -1376,6 +1383,7 @@ BEGIN
   SELECT account_kind INTO v_kind FROM club_invite_private.classify_account(v_email);
   IF v_kind IS NULL OR v_kind='conflict'
      OR (v_a.request_kind='initial' AND v_kind IS DISTINCT FROM 'signup_required')
+     OR (v_a.kind='group_invite' AND v_kind='registered')
      OR (v_a.kind='auth_confirmation' AND NOT club_invite_private.auth_resend_ok(v_email))
   THEN RETURN club_invite_private.fail_reservation(p_operation_id,'cancelled_before_claim'); END IF;
   IF v_a.kind='group_invite' THEN

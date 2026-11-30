@@ -848,6 +848,30 @@ BEGIN
  END IF;
 END $$;
 
+-- Harden the existing normal-link lookup without changing its RPC signature,
+-- grants, throttle table or request/approval flow. Ambiguous and ineligible
+-- accounts return no candidate instead of LIMIT 1 selecting an arbitrary row.
+CREATE OR REPLACE FUNCTION public.find_profile_link_account(p_club_id uuid, p_email text)
+RETURNS TABLE(auth_user_id uuid,display_name text,identifier text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE attempts integer; kind text; target uuid; normalized text;
+BEGIN
+ IF auth.uid() IS NULL OR NOT public.can_manage_player_profile_club(p_club_id)
+ THEN RAISE EXCEPTION 'アカウントを確認する権限がありません'; END IF;
+ normalized:=club_invite_private.normalize_email(p_email);
+ IF normalized IS NULL OR length(normalized)<5 OR position('@' in normalized)<2
+ THEN RAISE EXCEPTION '本人から確認したメールアドレスを完全一致で入力してください'; END IF;
+ INSERT INTO profile_link_private.account_lookups VALUES(auth.uid(),clock_timestamp(),1)
+ ON CONFLICT ON CONSTRAINT account_lookups_pkey DO UPDATE SET
+  lookup_count=CASE WHEN profile_link_private.account_lookups.window_started_at<clock_timestamp()-interval '10 minutes' THEN 1 ELSE profile_link_private.account_lookups.lookup_count+1 END,
+  window_started_at=CASE WHEN profile_link_private.account_lookups.window_started_at<clock_timestamp()-interval '10 minutes' THEN clock_timestamp() ELSE profile_link_private.account_lookups.window_started_at END
+ RETURNING lookup_count INTO attempts;
+ IF attempts>20 THEN RAISE EXCEPTION '確認回数の上限です。時間をおいて再度お試しください'; END IF;
+ SELECT a.account_kind,a.target_auth_id INTO kind,target FROM club_invite_private.classify_account(normalized) a;
+ IF kind IS DISTINCT FROM 'registered' OR target IS NULL THEN RETURN; END IF;
+ RETURN QUERY SELECT p.id,p.display_name,'アカウント '||left(p.id::text,8) FROM public.profiles p WHERE p.id=target;
+END $$;
+
 -- Approved interpretation of 20 per 10 minutes: at most 20 accepted
 -- lookups in any rolling ten-minute window (start exclusive).
 -- One bounded timestamp array per manager, no email or target information.
@@ -1801,7 +1825,7 @@ CREATE FUNCTION club_invite_private.guard_registered_invite_merge()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $registered_invite_guard$
 DECLARE v_t club_invite_private.lookup_tickets%ROWTYPE;
  v_r public.player_profile_link_requests%ROWTYPE;
- v_digest bytea; v_target uuid;
+ v_digest bytea; v_target uuid; v_email text; v_kind text; v_class_target uuid;
 BEGIN
  IF NEW.link_request_id IS NULL THEN RETURN NEW; END IF;
  SELECT * INTO v_t FROM club_invite_private.lookup_tickets
@@ -1841,6 +1865,10 @@ BEGIN
  OR NOT club_invite_private.manager_ok(v_t.manager_auth_id,v_t.club_id,v_t.member_id)
  OR NOT club_invite_private.source_in_scope(v_t.club_id,v_t.member_id,v_t.source_profile_id)
  OR v_r.expires_at<=clock_timestamp()
+ THEN RAISE SQLSTATE 'PT409' USING MESSAGE='招待の連携内容を再確認してください'; END IF;
+ SELECT email INTO v_email FROM auth.users WHERE id=v_t.target_auth_id;
+ SELECT account_kind,target_auth_id INTO v_kind,v_class_target FROM club_invite_private.classify_account(v_email);
+ IF v_kind IS DISTINCT FROM 'registered' OR v_class_target IS DISTINCT FROM v_t.target_auth_id
  THEN RAISE SQLSTATE 'PT409' USING MESSAGE='招待の連携内容を再確認してください'; END IF;
  RETURN NEW;
 END $registered_invite_guard$;
@@ -3121,6 +3149,30 @@ BEGIN
  END IF;
 END $$;
 
+-- Harden the existing normal-link lookup without changing its RPC signature,
+-- grants, throttle table or request/approval flow. Ambiguous and ineligible
+-- accounts return no candidate instead of LIMIT 1 selecting an arbitrary row.
+CREATE OR REPLACE FUNCTION public.find_profile_link_account(p_club_id uuid, p_email text)
+RETURNS TABLE(auth_user_id uuid,display_name text,identifier text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE attempts integer; kind text; target uuid; normalized text;
+BEGIN
+ IF auth.uid() IS NULL OR NOT public.can_manage_player_profile_club(p_club_id)
+ THEN RAISE EXCEPTION 'アカウントを確認する権限がありません'; END IF;
+ normalized:=club_invite_private.normalize_email(p_email);
+ IF normalized IS NULL OR length(normalized)<5 OR position('@' in normalized)<2
+ THEN RAISE EXCEPTION '本人から確認したメールアドレスを完全一致で入力してください'; END IF;
+ INSERT INTO profile_link_private.account_lookups VALUES(auth.uid(),clock_timestamp(),1)
+ ON CONFLICT ON CONSTRAINT account_lookups_pkey DO UPDATE SET
+  lookup_count=CASE WHEN profile_link_private.account_lookups.window_started_at<clock_timestamp()-interval '10 minutes' THEN 1 ELSE profile_link_private.account_lookups.lookup_count+1 END,
+  window_started_at=CASE WHEN profile_link_private.account_lookups.window_started_at<clock_timestamp()-interval '10 minutes' THEN clock_timestamp() ELSE profile_link_private.account_lookups.window_started_at END
+ RETURNING lookup_count INTO attempts;
+ IF attempts>20 THEN RAISE EXCEPTION '確認回数の上限です。時間をおいて再度お試しください'; END IF;
+ SELECT a.account_kind,a.target_auth_id INTO kind,target FROM club_invite_private.classify_account(normalized) a;
+ IF kind IS DISTINCT FROM 'registered' OR target IS NULL THEN RETURN; END IF;
+ RETURN QUERY SELECT p.id,p.display_name,'アカウント '||left(p.id::text,8) FROM public.profiles p WHERE p.id=target;
+END $$;
+
 -- Approved interpretation of 20 per 10 minutes: at most 20 accepted
 -- lookups in any rolling ten-minute window (start exclusive).
 -- One bounded timestamp array per manager, no email or target information.
@@ -4074,7 +4126,7 @@ CREATE FUNCTION club_invite_private.guard_registered_invite_merge()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $registered_invite_guard$
 DECLARE v_t club_invite_private.lookup_tickets%ROWTYPE;
  v_r public.player_profile_link_requests%ROWTYPE;
- v_digest bytea; v_target uuid;
+ v_digest bytea; v_target uuid; v_email text; v_kind text; v_class_target uuid;
 BEGIN
  IF NEW.link_request_id IS NULL THEN RETURN NEW; END IF;
  SELECT * INTO v_t FROM club_invite_private.lookup_tickets
@@ -4114,6 +4166,10 @@ BEGIN
  OR NOT club_invite_private.manager_ok(v_t.manager_auth_id,v_t.club_id,v_t.member_id)
  OR NOT club_invite_private.source_in_scope(v_t.club_id,v_t.member_id,v_t.source_profile_id)
  OR v_r.expires_at<=clock_timestamp()
+ THEN RAISE SQLSTATE 'PT409' USING MESSAGE='招待の連携内容を再確認してください'; END IF;
+ SELECT email INTO v_email FROM auth.users WHERE id=v_t.target_auth_id;
+ SELECT account_kind,target_auth_id INTO v_kind,v_class_target FROM club_invite_private.classify_account(v_email);
+ IF v_kind IS DISTINCT FROM 'registered' OR v_class_target IS DISTINCT FROM v_t.target_auth_id
  THEN RAISE SQLSTATE 'PT409' USING MESSAGE='招待の連携内容を再確認してください'; END IF;
  RETURN NEW;
 END $registered_invite_guard$;

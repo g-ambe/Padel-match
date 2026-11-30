@@ -35,6 +35,8 @@ def functions_snapshot():
  raw=val("SELECT coalesce(jsonb_object_agg(p.oid::regprocedure::text,md5(jsonb_build_array(pg_get_functiondef(p.oid),p.proacl,p.proconfig,p.proowner)::text)),'{}'::jsonb) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prokind='f' AND n.nspname IN ('public','profile_link_private')")
  return json.loads(raw)
 before_functions=functions_snapshot()
+legacy_signature=next(k for k in before_functions if k.endswith('find_profile_link_account(uuid,text)'))
+before_legacy_acl=val("SELECT coalesce(proacl::text,'NULL')||'|'||proowner::text FROM pg_proc WHERE oid='public.find_profile_link_account(uuid,text)'::regprocedure")
 needle='END $formal_install_gate$;';assert candidate.count(needle)==1
 test_assert="\nDO $test_search_path$ BEGIN IF current_setting('search_path')<>'public, extensions' THEN RAISE EXCEPTION 'search_path not restored'; END IF; END $test_search_path$;\n"
 run_copy=candidate.replace(needle,needle+test_assert)
@@ -42,8 +44,10 @@ r=sql("SET search_path TO public, extensions;\n"+approval+run_copy+"\nSELECT cur
 assert r.stdout.strip().endswith('public, extensions'),r.stdout[-1000:]
 print('PASS normal conditions commit and search_path restored',flush=True)
 after_functions=functions_snapshot()
-assert all(after_functions.get(k)==v for k,v in before_functions.items()),'existing function definition or ACL changed'
-print('PASS existing public/private function definitions and ACL unchanged',flush=True)
+assert all(after_functions.get(k)==v for k,v in before_functions.items() if k!=legacy_signature),'unrelated existing function definition or ACL changed'
+assert after_functions.get(legacy_signature)!=before_functions[legacy_signature]
+assert val("SELECT coalesce(proacl::text,'NULL')||'|'||proowner::text FROM pg_proc WHERE oid='public.find_profile_link_account(uuid,text)'::regprocedure")==before_legacy_acl
+print('PASS legacy lookup deliberately hardened with original owner/ACL; other existing function definitions unchanged',flush=True)
 result=val("SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='club_invite_private' AND c.relkind='r')||'|'||(SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='club_invite_private')||'|'||(SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname=ANY(ARRAY['check_club_invite_account','consume_club_invite_lookup','reserve_club_invite_send','reserve_club_invite_resend','claim_club_invite_send','finalize_club_invite_send','cancel_club_invite','get_club_invite_status','list_my_club_invites','preview_my_club_invite','preview_club_invite_rebind','rebind_club_invite','accept_my_club_invite','reject_my_club_invite']))")
 assert result=='6|37|14',result
 assert val("SELECT send_enabled::text FROM club_invite_private.settings")=='false'

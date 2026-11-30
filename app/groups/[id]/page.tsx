@@ -657,6 +657,7 @@ function MemberRow({ member, onInviteRequest, initialInviteEmail, ownerProtected
   const roleTimer=useRef<ReturnType<typeof setTimeout>|null>(null),roleInFlight=useRef(false),rowAlive=useRef(true);
   useEffect(()=>{rowAlive.current=true;return()=>{rowAlive.current=false;if(roleTimer.current)clearTimeout(roleTimer.current);};},[]);
   const selectRole=async(role:Role)=>{if(roleInFlight.current||loading)return;setR(role);if(role===member.role){setRoleEditing(false);return;}roleInFlight.current=true;setRoleSaved(false);try{if(await onRole(member,role)){if(!rowAlive.current)return;setRoleEditing(false);setRoleSaved(true);roleTimer.current=setTimeout(()=>setRoleSaved(false),2500);}}finally{roleInFlight.current=false;}};
+  const [inviteAvailable,setInviteAvailable]=useState<boolean|null>(null);
   const [search, setSearch] = useState("");
   const [candidates, setCandidates] = useState<AccountCandidate[]>([]);
   const [selected, setSelected] = useState<AccountCandidate | null>(null);
@@ -705,10 +706,10 @@ function MemberRow({ member, onInviteRequest, initialInviteEmail, ownerProtected
       ) : (
         <div className="space-y-1">
           <div className="flex min-w-0 flex-wrap items-center gap-2"><p className="min-w-0 break-words font-semibold">{member.public_unlinked !== undefined ? member.display_name : groupMemberLabel(member)}</p>{isLinkedSelf && <span className="app-badge badge-self">あなた</span>}{canViewRole && <span className="app-badge badge-role">{roleLabel[member.role]}</span>}</div>
-          {!cannotEdit && !hideRoleAndOps && !member.linked_auth_user_id && <div className="flex gap-2"><button className="rounded border border-zinc-500 px-3 py-1 text-sm" onClick={() => setEditing(true)}>従来の本人連携検索</button></div>}
+          {!cannotEdit && !hideRoleAndOps && !member.linked_auth_user_id && inviteAvailable===false && <div className="flex gap-2"><button className="rounded border border-zinc-500 px-3 py-1 text-sm" onClick={() => setEditing(true)}>従来の本人連携検索</button></div>}
         </div>
       )}
-      {!cannotEdit&&!hideRoleAndOps&&!member.linked_auth_user_id&&!pending&&<ClubInvitationManager key={`${myAuthUserId}:${clubId}:${member.id}`} clubId={clubId} memberId={member.id} initialEmail={initialInviteEmail} onRequested={onInviteRequest}/>}
+      {!cannotEdit&&!hideRoleAndOps&&!member.linked_auth_user_id&&!pending&&<ClubInvitationManager key={`${myAuthUserId}:${clubId}:${member.id}`} clubId={clubId} memberId={member.id} initialEmail={initialInviteEmail} onRequested={onInviteRequest} onAvailability={setInviteAvailable}/>}
       {nameEditable && !hideRoleAndOps && <ClubMemberFields member={member} context={nameContext} state={member.field_state??null} onSaved={onFieldSaved} onReload={onFieldReload}/>}
       {!cannotEdit&&!hideRoleAndOps&&<div className="mt-3 flex min-h-11 items-center justify-between gap-2"><span className="text-xs text-zinc-400">役職</span>{roleEditing?<select aria-label="役職" disabled={loading||ownerProtected} className="min-h-11 min-w-0 rounded-lg bg-zinc-700 p-2" value={r} onChange={e=>void selectRole(e.target.value as Role)}><option value="main_admin" disabled={!canManageTargetMember({isSuperUser,myRole:currentRole},"main_admin")}>メイン管理者</option><option value="sub_admin">サブ管理者</option><option value="member">メンバー</option></select>:<span className="flex items-center gap-2">{roleLabel[member.role]}{roleSaved&&<span role="status" aria-label="役職を保存しました" className="text-emerald-500"><GroupActionIcon name="check"/></span>}<button type="button" aria-label="役職を編集" disabled={loading||ownerProtected} className="flex min-h-11 min-w-11 items-center justify-center disabled:opacity-40" onClick={()=>{setR(member.role);setRoleEditing(true);}}><GroupActionIcon name="pencil"/></button></span>}</div>}
       {!nameEditable&&!hideRoleAndOps&&member.linked_auth_user_id&&member.field_state&&<p className="mt-2 text-sm text-zinc-400">未所属者への表示：{member.field_state.public_name_enabled?"公開":"非公開"}</p>}

@@ -98,6 +98,8 @@ CREATE TABLE club_invite_private.invitations (
   recipient_auth_id uuid,
   email_digest bytea NOT NULL CHECK (octet_length(email_digest)=32),
   email_ciphertext bytea,
+  -- Legacy ciphertext has no evidence of original local-part case.
+  delivery_case_verified boolean NOT NULL DEFAULT false,
   recovery_digest bytea CHECK (recovery_digest IS NULL OR octet_length(recovery_digest)=32),
   generation integer NOT NULL DEFAULT 0 CHECK (generation>=0),
   status text NOT NULL DEFAULT 'pending'
@@ -157,6 +159,8 @@ CREATE TABLE club_invite_private.lookup_tickets (
   source_profile_id uuid NOT NULL,
   target_auth_id uuid NOT NULL,
   email_digest bytea NOT NULL CHECK (octet_length(email_digest)=32),
+  -- Keyed binding to the supported original delivery address, not plaintext.
+  delivery_digest bytea CHECK (delivery_digest IS NULL OR octet_length(delivery_digest)=32),
   expires_at timestamptz NOT NULL,
   consumed_at timestamptz
 );
@@ -514,9 +518,9 @@ END $$;
 
 CREATE FUNCTION club_invite_private.encrypt_email(p_email text)
 RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
-DECLARE v text:=club_invite_private.normalize_email(p_email);
+DECLARE v text:=club_invite_private.trim_invite_email(p_email);
 BEGIN
- IF v IS NULL THEN RAISE SQLSTATE '22023' USING MESSAGE='Invalid invitation address'; END IF;
+ IF club_invite_private.normalize_email(v) IS NULL THEN RAISE SQLSTATE '22023' USING MESSAGE='Invalid invitation address'; END IF;
  RETURN extensions.pgp_sym_encrypt(v,
    encode(club_invite_private.key_bytes('encryption'),'base64'),
    'cipher-algo=aes256,compress-algo=0,disable-mdc=0');
@@ -533,7 +537,7 @@ BEGIN
  END IF;
  v:=extensions.pgp_sym_decrypt(p_cipher,
    encode(club_invite_private.key_bytes('encryption'),'base64'));
- IF club_invite_private.normalize_email(v) IS DISTINCT FROM v
+ IF club_invite_private.normalize_email(v) IS NULL
  OR club_invite_private.email_hmac(v) IS DISTINCT FROM p_digest
  THEN RAISE SQLSTATE 'PT503' USING MESSAGE='Invitation address unavailable'; END IF;
  RETURN v;
@@ -763,9 +767,11 @@ BEGIN
   v_digest:=club_invite_private.email_hmac(v_email);
   v_secret:=club_invite_private.new_secret();
   INSERT INTO club_invite_private.lookup_tickets(ticket_digest,manager_auth_id,club_id,member_id,
-    source_profile_id,target_auth_id,email_digest,expires_at,account_kind)
+    source_profile_id,target_auth_id,email_digest,delivery_digest,expires_at,account_kind)
   VALUES(club_invite_private.secret_hash(v_secret),v_actor,p_club,p_member,
-    v_source,v_target,v_digest,clock_timestamp()+interval '5 minutes',v_kind);
+    v_source,v_target,v_digest,club_invite_private.request_fingerprint(jsonb_build_array(
+      'delivery-address-v1',club_invite_private.trim_invite_email(p_email))),
+    clock_timestamp()+interval '5 minutes',v_kind);
   RETURN jsonb_build_object('status',v_kind,'ticket',v_secret);
  EXCEPTION WHEN OTHERS THEN
   RETURN jsonb_build_object('status','unavailable');
@@ -922,10 +928,12 @@ BEGIN
  WHERE ticket_digest=v_ticket_hash AND manager_auth_id=p_actor
   AND club_id=p_club AND member_id=p_member FOR UPDATE;
  IF NOT FOUND OR v_t.account_kind<>'signup_required' OR v_t.email_digest IS DISTINCT FROM v_digest
+ OR v_t.delivery_digest IS DISTINCT FROM club_invite_private.request_fingerprint(
+   jsonb_build_array('delivery-address-v1',club_invite_private.trim_invite_email(p_email)))
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_actor_digest:=club_invite_private.request_fingerprint(jsonb_build_array('manager',p_actor));
  v_request:=club_invite_private.request_fingerprint(jsonb_build_array('initial',p_club,p_member,
-    encode(v_ticket_hash,'hex'),encode(v_digest,'hex'),p_operation_id));
+    encode(v_ticket_hash,'hex'),encode(v_digest,'hex'),encode(v_t.delivery_digest,'hex'),p_operation_id));
  IF v_t.consumed_at IS NOT NULL THEN
   SELECT * INTO v_a FROM club_invite_private.send_attempts WHERE operation_id=p_operation_id;
   IF FOUND AND v_t.consumed_operation_id=p_operation_id AND v_a.request_digest=v_request
@@ -949,9 +957,9 @@ BEGIN
  -- Do not disclose destination/global quota reasons or other-group activity.
  IF v_quota<>'ok' THEN RETURN jsonb_build_object('status','temporarily_unavailable'); END IF;
  INSERT INTO club_invite_private.invitations(club_id,member_id,source_profile_id,inviter_auth_id,
-  email_digest,email_ciphertext,generation,created_at,expires_at)
+  email_digest,email_ciphertext,delivery_case_verified,generation,created_at,expires_at)
  VALUES(p_club,p_member,v_t.source_profile_id,p_actor,v_digest,
-  club_invite_private.encrypt_email(v_email),1,v_now,v_now+interval '168 hours')
+  club_invite_private.encrypt_email(p_email),true,1,v_now,v_now+interval '168 hours')
  RETURNING id INTO v_id;
  INSERT INTO club_invite_private.send_attempts(operation_id,invite_id,club_id,member_id,
   quota_manager_id,email_digest,generation,actor_kind,reserved_at,day_jst,
@@ -1026,6 +1034,7 @@ BEGIN
  IF club_invite_private.operation_taken(p_operation_id)
  OR NOT club_invite_private.invite_usable(v_i,p_generation)
  OR v_i.bound_auth_id IS NOT NULL OR v_i.email_ciphertext IS NULL
+ OR NOT v_i.delivery_case_verified
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_email:=club_invite_private.decrypt_email(v_i.email_ciphertext,v_i.email_digest);
  IF NOT club_invite_private.supported_delivery_email(v_email) THEN RETURN jsonb_build_object('status','not_found'); END IF;
@@ -1100,6 +1109,7 @@ BEGIN
  SELECT * INTO v_i FROM club_invite_private.invitations WHERE id=v_a.invite_id FOR UPDATE;
  IF NOT FOUND OR NOT club_invite_private.invite_usable(v_i,v_a.generation)
  OR v_i.bound_auth_id IS NOT NULL OR v_i.email_ciphertext IS NULL
+ OR NOT v_i.delivery_case_verified
  OR v_i.club_id IS DISTINCT FROM v_a.club_id OR v_i.member_id IS DISTINCT FROM v_a.member_id
  OR v_i.email_digest IS DISTINCT FROM v_a.email_digest
  THEN RETURN club_invite_private.fail_reservation(p_operation_id,'cancelled_before_claim'); END IF;

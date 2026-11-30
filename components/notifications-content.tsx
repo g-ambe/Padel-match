@@ -12,29 +12,51 @@ import { listClubInvitations, type ClubInvitation } from "@/lib/club-invitations
 type NotificationFilter = "すべて" | "未読" | "既読";
 type AppNotification = { id: string; title: string; body: string | null; is_read: boolean; created_at: string; related_owner_transfer_request_id: string | null; related_profile_link_request_id: string | null; related_club_id: string | null; related_join_request_id: string | null; };
 
-export function NotificationsContent({ onNavigate, onUnreadChange }: { onNavigate?: () => void; onUnreadChange?: (count: number) => void }) {
+type NotificationProps = { onNavigate?: () => void; onUnreadChange?: (count: number) => void };
+export function NotificationsContent(props: NotificationProps) {
   const account=useSessionAccount();
+  useEffect(()=>{props.onUnreadChange?.(0);},[account.ready,account.id,props.onUnreadChange]);
+  if (!account.ready) return <p role="status">ログイン状態を確認しています...</p>;
+  if (!account.id) return <p className="text-sm">ログイン後に通知を確認できます。</p>;
+  return <NotificationsForAccount key={account.id} accountId={account.id} {...props}/>;
+}
+
+function NotificationsForAccount({ accountId, onNavigate, onUnreadChange }: NotificationProps & {accountId:string}) {
   const [rows, setRows] = useState<AppNotification[]>([]);
   const [invitations,setInvitations]=useState<ClubInvitation[]>([]);
   const [inviteError,setInviteError]=useState(false);
   const [filter, setFilter] = useState<NotificationFilter>("すべて");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [authEpoch,setAuthEpoch]=useState(0);
 
-  const load = async () => {
-    const s = getSupabaseClient();
-    if (!s) return;
-    setLoading(true);
-    setError("");
-    const { data, error: e } = await s.from("notifications").select("id,title,body,is_read,created_at,related_profile_link_request_id,related_club_id,related_join_request_id,related_owner_transfer_request_id").order("created_at", { ascending: false });
-    if (e) setError("通知の取得に失敗しました");
-    setRows((data ?? []) as AppNotification[]);
-    setLoading(false);
-  };
-
-  useEffect(() => { void load(); }, []);
-  useEffect(()=>{let current=true;setInvitations([]);setInviteError(false);const s=getSupabaseClient();if(account.id&&s)void listClubInvitations(s).then(items=>{if(current)setInvitations(items);}).catch(()=>{if(current)setInviteError(true);});return()=>{current=false;};},[account.id]);
-  useGroupOriginRestore(account.id,!loading);
+  useEffect(()=>{
+    let current=true;
+    const s=getSupabaseClient();
+    if (!s) { setLoading(false);setError("通知の取得に失敗しました");return ()=>{current=false;}; }
+    let invalidated=false, mounted=true;
+    const {data:subscription}=s.auth.onAuthStateChange((_event,session)=>{
+      if (!mounted) return;
+      if (session?.user.id!==accountId) {
+        current=false;invalidated=true;
+        setRows([]);setInvitations([]);setInviteError(false);setError("");setLoading(true);onUnreadChange?.(0);
+      } else if (invalidated) { invalidated=false;setAuthEpoch(n=>n+1); }
+    });
+    void (async()=>{
+      try {
+        const {data:identity,error:identityError}=await s.auth.getUser();
+        if (!current) return;
+        if (identityError || identity.user?.id!==accountId) { setLoading(false);return; }
+        void listClubInvitations(s).then(items=>{if(current)setInvitations(items);}).catch(()=>{if(current)setInviteError(true);});
+        const {data,error:e}=await s.from("notifications").select("id,title,body,is_read,created_at,related_profile_link_request_id,related_club_id,related_join_request_id,related_owner_transfer_request_id").order("created_at", {ascending:false});
+        if(!current)return;
+        if(e)setError("通知の取得に失敗しました");
+        setRows((data??[]) as AppNotification[]);setLoading(false);
+      } catch {if(current){setLoading(false);setError("通知の取得に失敗しました");}}
+    })();
+    return ()=>{current=false;mounted=false;subscription.subscription.unsubscribe();};
+  },[accountId,authEpoch,onUnreadChange]);
+  useGroupOriginRestore(accountId,!loading);
 
   const unreadCount = useMemo(() => rows.filter((r) => !r.is_read).length, [rows]);
   useEffect(()=>{onUnreadChange?.(unreadCount);},[unreadCount,onUnreadChange]);

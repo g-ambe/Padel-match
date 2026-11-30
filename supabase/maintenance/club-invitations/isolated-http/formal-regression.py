@@ -24,6 +24,12 @@ def ranking(expected,forbidden=None):
 assert db('SELECT operations_enabled::text FROM club_invite_private.settings')=='false'
 status,legacy=http(R,'/rpc/find_profile_link_account',{'p_club_id':club,'p_email':recipient.upper()},tokens[manager]);assert status==200 and len(legacy)==1 and legacy[0]['auth_user_id']==ids[recipient]
 print('PASS normal legacy search remains available with invitation gate OFF',flush=True)
+# Synthetic rollback-only namespace rename demonstrates that the normal
+# lookup itself does not depend on the invitation private schema.
+probe="BEGIN; ALTER SCHEMA club_invite_private RENAME TO club_invite_private_hidden; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub='%s'; SELECT count(*) FROM public.find_profile_link_account('%s','%s'); ROLLBACK;"%(ids[manager],club,recipient)
+assert db(probe).endswith('1')
+print('PASS legacy lookup remains independent of invitation private schema',flush=True)
+
 before=ranking(src)
 status,link=http(R,'/rpc/request_player_profile_link',{'p_club_id':club,'p_member_id':member,'p_target_auth_user_id':ids[recipient]},tokens[manager]);assert status==200 and isinstance(link,str),(status,link)
 status,pv=http(R,'/rpc/get_player_profile_link_request',{'p_request_id':link},tokens[recipient]);assert status==200 and pv.get('review_token'),(status,pv)

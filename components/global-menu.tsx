@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { SettingsContent } from "./settings-content";
 import { NotificationsContent } from "./notifications-content";
@@ -34,8 +34,11 @@ export function GlobalMenu() {
   const pathname = usePathname();
   const { queue } = useScoreSaves();
   const [open, setOpen] = useState(false);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [unreadState, setUnreadState] = useState<{owner:string|null;count:number}>({owner:null,count:0});
+  const [unreadEpoch,setUnreadEpoch]=useState(0);
   const account = useSessionAccount(), tutorial = useTutorial();
+  const unreadCount = account.ready && account.id === unreadState.owner ? unreadState.count : 0;
+  const setUnreadCount = useCallback((count:number)=>setUnreadState(previous=>previous.owner===account.id && previous.count===count ? previous : {owner:account.id,count}),[account.id]);
   const hasSession = account.ready && !!account.id;
   const [panel, setPanel] = useState("menu");
   const [practiceKind, setPracticeKind] = useState<ExperienceKind>("topic");
@@ -67,21 +70,25 @@ export function GlobalMenu() {
   },[account.id]);
 
   useEffect(() => {
-    let active=true;
+    let active=true, mounted=true, invalidated=false;
+    const supabase=getSupabaseClient(), owner=account.id;
+    const subscription=supabase?.auth.onAuthStateChange((_event,session)=>{
+      if(!mounted)return;
+      if((session?.user.id??null)!==owner){active=false;invalidated=true;setUnreadState({owner:null,count:0});}
+      else if(invalidated){invalidated=false;setUnreadEpoch(n=>n+1);}
+    }).data.subscription;
     const loadUnread = async () => {
       if(open&&panel==="notifications")return;
-      if (!hasSession) {
-        setUnreadCount(0);
-        return;
-      }
-      const supabase = getSupabaseClient();
+      if (!hasSession || !owner) { setUnreadCount(0);return; }
       if (!supabase) return;
+      const {data,error}=await supabase.auth.getUser();
+      if(!active || error || data.user?.id!==owner)return;
       const { count } = await supabase.from("notifications").select("id", { count: "exact", head: true }).eq("is_read", false);
       if(active)setUnreadCount(count ?? 0);
     };
     void loadUnread();
-    return()=>{active=false;};
-  }, [pathname, open, hasSession, account.id, panel]);
+    return()=>{active=false;mounted=false;subscription?.unsubscribe();};
+  }, [pathname, open, hasSession, account.id, panel, unreadEpoch, setUnreadCount]);
 
   useEffect(() => {
     if (!open) return;

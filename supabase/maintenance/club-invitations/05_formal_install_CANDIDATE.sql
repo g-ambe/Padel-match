@@ -820,11 +820,12 @@ END $$;
 CREATE OR REPLACE FUNCTION public.find_profile_link_account(p_club_id uuid, p_email text)
 RETURNS TABLE(auth_user_id uuid,display_name text,identifier text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
-DECLARE attempts integer; kind text; target uuid; normalized text;
+DECLARE attempts integer; target uuid; normalized text; matches integer; confirmed boolean; usable boolean;
 BEGIN
  IF auth.uid() IS NULL OR NOT public.can_manage_player_profile_club(p_club_id)
  THEN RAISE EXCEPTION 'アカウントを確認する権限がありません'; END IF;
- normalized:=club_invite_private.normalize_email(p_email);
+ normalized:=lower(btrim(p_email));
+ IF octet_length(normalized) NOT BETWEEN 3 AND 254 OR normalized !~ '^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$' THEN normalized:=NULL; END IF;
  IF normalized IS NULL OR length(normalized)<5 OR position('@' in normalized)<2
  THEN RAISE EXCEPTION '本人から確認したメールアドレスを完全一致で入力してください'; END IF;
  INSERT INTO profile_link_private.account_lookups VALUES(auth.uid(),clock_timestamp(),1)
@@ -833,8 +834,16 @@ BEGIN
   window_started_at=CASE WHEN profile_link_private.account_lookups.window_started_at<clock_timestamp()-interval '10 minutes' THEN clock_timestamp() ELSE profile_link_private.account_lookups.window_started_at END
  RETURNING lookup_count INTO attempts;
  IF attempts>20 THEN RAISE EXCEPTION '確認回数の上限です。時間をおいて再度お試しください'; END IF;
- SELECT a.account_kind,a.target_auth_id INTO kind,target FROM club_invite_private.classify_account(normalized) a;
- IF kind IS DISTINCT FROM 'registered' OR target IS NULL THEN RETURN; END IF;
+ SELECT count(*) INTO matches FROM auth.users u WHERE lower(btrim(u.email))=normalized;
+ IF matches<>1 THEN RETURN; END IF;
+ BEGIN
+  SELECT u.id,u.email_confirmed_at IS NOT NULL,
+   NOT coalesce(u.is_anonymous,false) AND u.deleted_at IS NULL
+    AND (u.banned_until IS NULL OR u.banned_until<=clock_timestamp())
+  INTO STRICT target,confirmed,usable FROM auth.users u WHERE lower(btrim(u.email))=normalized FOR SHARE;
+ EXCEPTION WHEN no_data_found OR too_many_rows THEN RETURN; END;
+ IF confirmed IS NOT TRUE OR usable IS NOT TRUE OR NOT EXISTS(SELECT 1 FROM public.profiles WHERE id=target)
+ THEN RETURN; END IF;
  RETURN QUERY SELECT p.id,p.display_name,'アカウント '||left(p.id::text,8) FROM public.profiles p WHERE p.id=target;
 END $$;
 
@@ -1093,12 +1102,30 @@ BEGIN
  IF NOT club_invite_private.supported_delivery_email(club_invite_private.trim_invite_email(p_email)) THEN RETURN jsonb_build_object('status','invalid'); END IF;
  v_ticket_hash:=club_invite_private.secret_hash(p_ticket);
  IF NOT (v_ticket_hash IS NOT NULL AND EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t WHERE t.ticket_digest=v_ticket_hash AND t.manager_auth_id=p_actor AND t.club_id=p_club AND t.member_id=p_member AND t.account_kind='signup_required' AND club_invite_private.manager_ok(p_actor,p_club,p_member) AND t.email_digest=club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email)) AND t.delivery_digest=club_invite_private.request_fingerprint(jsonb_build_array('delivery-address-v1',club_invite_private.trim_invite_email(p_email))))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ IF NOT EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t
+  WHERE t.ticket_digest=v_ticket_hash AND (
+    (t.consumed_at IS NULL AND t.expires_at>clock_timestamp() AND NOT club_invite_private.operation_taken(p_operation_id))
+    OR (t.consumed_at IS NOT NULL AND t.consumed_operation_id=p_operation_id AND EXISTS(
+      SELECT 1 FROM club_invite_private.send_attempts a WHERE a.operation_id=p_operation_id
+       AND a.request_digest=club_invite_private.request_fingerprint(jsonb_build_array('initial',p_club,p_member,
+        encode(v_ticket_hash,'hex'),encode(t.email_digest,'hex'),encode(t.delivery_digest,'hex'),p_operation_id))
+       AND a.actor_binding_digest=club_invite_private.request_fingerprint(jsonb_build_array('manager',p_actor))))))
+ THEN RETURN jsonb_build_object('status','conflict'); END IF;
  PERFORM profile_link_private.serialize_operations();
  IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF NOT club_invite_private.supported_delivery_email(club_invite_private.trim_invite_email(p_email)) THEN RETURN jsonb_build_object('status','invalid'); END IF;
  v_ticket_hash:=club_invite_private.secret_hash(p_ticket);
  IF NOT (v_ticket_hash IS NOT NULL AND EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t WHERE t.ticket_digest=v_ticket_hash AND t.manager_auth_id=p_actor AND t.club_id=p_club AND t.member_id=p_member AND t.account_kind='signup_required' AND club_invite_private.manager_ok(p_actor,p_club,p_member) AND t.email_digest=club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email)) AND t.delivery_digest=club_invite_private.request_fingerprint(jsonb_build_array('delivery-address-v1',club_invite_private.trim_invite_email(p_email))))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ IF NOT EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t
+  WHERE t.ticket_digest=v_ticket_hash AND (
+    (t.consumed_at IS NULL AND t.expires_at>clock_timestamp() AND NOT club_invite_private.operation_taken(p_operation_id))
+    OR (t.consumed_at IS NOT NULL AND t.consumed_operation_id=p_operation_id AND EXISTS(
+      SELECT 1 FROM club_invite_private.send_attempts a WHERE a.operation_id=p_operation_id
+       AND a.request_digest=club_invite_private.request_fingerprint(jsonb_build_array('initial',p_club,p_member,
+        encode(v_ticket_hash,'hex'),encode(t.email_digest,'hex'),encode(t.delivery_digest,'hex'),p_operation_id))
+       AND a.actor_binding_digest=club_invite_private.request_fingerprint(jsonb_build_array('manager',p_actor))))))
+ THEN RETURN jsonb_build_object('status','conflict'); END IF;
  PERFORM club_invite_private.settle_scoped(p_member,NULL,club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email)));
  v_now:=clock_timestamp();
  IF NOT club_invite_private.manager_ok(p_actor,p_club,p_member)

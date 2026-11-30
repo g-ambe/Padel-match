@@ -59,6 +59,13 @@ PR #7209635919 / Issue #7209633037、証跡HEAD a0f4e6d58425491723fcdc062565ef2e
 
 ## 登録済み検索の互換性・復旧上の注意（候補）
 
-旧 `find_profile_link_account(uuid,text)` は既存の呼出し・戻り値・owner・ACL・検索上限を維持し、同一正規化メールの複数一致・未確認・停止中・プロフィール欠落を候補なしとする。新しい招待側は候補名と既存の短い識別表示を示し、明示操作後に本人同意付き申請を作る。招待DBが利用できない場合は旧検索画面を残す。候補SQL適用後の旧検索はprivate schema内の分類関数へ依存するため、障害時にそのschemaだけを削除しない。通常連携を維持する復旧方式は別途独立レビュー・承認が必要であり、危険な旧LIMIT 1へ安易に戻さない。既存データの一括変更はしない。
+旧 `find_profile_link_account(uuid,text)` は既存の呼出し・戻り値・owner・ACL・検索上限を維持し、同一正規化メールの複数一致・未確認・停止中・プロフィール欠落を候補なしとする。新しい招待側は候補名と既存の短い識別表示を示し、明示操作後に本人同意付き申請を作る。招待DBが利用できない場合は旧検索画面を残す。候補SQLは改善済み旧検索を招待private schemaに依存しない定義とする。通常運用ではDBゲートOFF→配送・予約状態確認→必要なら旧Workerへ切替→通常検索・連携・監査確認の順とし、private schema削除は行わない。危険な旧LIMIT 1へ戻さない。既存データの一括変更はしない。
 
 メールのローカル部を大文字小文字で区別するサーバーでは、小文字化によるアカウント識別が別メールボックスを同一視し得る。候補確認と本人承認は緩和策であり本人のメールボックス同一性を技術的に証明しない。Issue #262 comment 7270527905のユーザー承認済み残存リスクとして記録する。
+
+
+## 障害時の依存関係（第2回独立レビュー対応候補）
+
+更新済み `public.find_profile_link_account(uuid,text)` 自体は `club_invite_private` に依存せず、正規化完全一致・一意性・確認済み／利用可能／profiles存在、既存の検索制限、signature・owner・ACL・空search_pathを維持する。この方式により、旧検索を復旧するために招待private schemaを残すことは必要条件ではない。ただし招待機能全体ではprivate schemaに依存する。public招待RPC、`club_invite_guard_registered_merge` triggerとそのguard関数、登録済み連携の `lookup_tickets.result_link_id` marker、`invitations`・`send_attempts`・各制限tableとcleanup/監査が残る。未処理招待やmarker、統合・監査履歴がある場合は停止を維持し、それらを消さない。
+
+通常の復旧は前記のDBゲートOFF→claim済み配送・予約確認（外部SMTPの途中取消は保証されない）→必要に応じ旧Worker切戻し→通常検索・連携・戦績・監査の確認→原因調査・別途承認後に再開。期限は延長しない。`DROP SCHEMA ... CASCADE`、旧LIMIT 1への復元、履歴repair、一括削除は行わない。実環境での復旧SQL実行は別承認が必要。

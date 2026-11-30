@@ -18,6 +18,16 @@ args2={'p_actor':mgr,'p_club':club2,'p_member':member2,'p_operation_id':str(uuid
 second=node({'mode':'route','service':service,'token':mgr_token,'args':args2});assert first['invite']!=second['invite']
 uid=signup(mail);confirm(mail);status,session=login(mail);assert status==200;token=session['access_token']
 db("INSERT INTO public.profiles(id,display_name,email) VALUES('%s','架空本人','%s'); INSERT INTO public.player_profiles(id,linked_auth_user_id,display_name) VALUES('20000000-0000-4000-8000-000000000098','%s','架空本人');"%(uid,mail,uid))
+status,lst=http(R,'/rpc/list_my_club_invites',{},token);assert status==200 and lst['invitations']==[]
+notices=db('SELECT count(*) FROM public.notifications')
+for expected in (first,second):
+ expires=db("SELECT expires_at::text FROM club_invite_private.invitations WHERE id='%s'"%expected['invite'])
+ link={'p_invite':expected['invite'],'p_generation':expected['generation'],'p_secret':expected['secret']}
+ status,review=http(R,'/rpc/preview_club_invite_rebind',link,token);assert status==200 and review.get('status')=='ok',(status,review)
+ binding={'p_operation_id':str(uuid.uuid4()),**link,'p_consent':True,'p_account_review_token':review['account_review_token']}
+ status,bound=http(R,'/rpc/rebind_club_invite',binding,token);assert status==200 and bound.get('status')=='rebound',(status,bound)
+ assert db("SELECT expires_at::text FROM club_invite_private.invitations WHERE id='%s'"%expected['invite'])==expires
+assert db('SELECT count(*) FROM public.notifications')==notices
 status,lst=http(R,'/rpc/list_my_club_invites',{},token);assert status==200 and {x['invite_id'] for x in lst['invitations']}=={first['invite'],second['invite']}
 status,bad=http(R,'/rpc/reject_my_club_invite',{'p_invite':second['invite'],'p_generation':second['generation'],'p_operation_id':str(uuid.uuid4())},out_token);assert status==200 and bad.get('status')!='rejected'
 status,rejected=http(R,'/rpc/reject_my_club_invite',{'p_invite':second['invite'],'p_generation':second['generation'],'p_operation_id':str(uuid.uuid4())},token);assert status==200 and rejected.get('status')=='rejected'

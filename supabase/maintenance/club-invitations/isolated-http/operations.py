@@ -19,6 +19,14 @@ DO $$ DECLARE d bytea:=decode(repeat('55',32),'hex'); t timestamptz:=clock_times
  IF club_invite_private.take_anonymous_limit('ip',d,t+interval '11 minutes') THEN RAISE EXCEPTION 'null not closed'; END IF;
  END $$; ROLLBACK;""")
 print('PASS anonymous fixed windows 10/IP, 3/invite, boundary and null fail-closed')
+# Stop must deny anonymous counts even if synthetic delivery is enabled.
+db("""BEGIN; UPDATE club_invite_private.settings SET operations_enabled=false;
+DO $$ DECLARE d bytea:=decode(repeat('ef',32),'hex'); BEGIN
+ IF club_invite_private.take_anonymous_limit('ip',d,clock_timestamp()) THEN RAISE EXCEPTION 'stop allowed anonymous'; END IF;
+ IF EXISTS(SELECT 1 FROM club_invite_private.anonymous_limits WHERE subject_digest=d) THEN RAISE EXCEPTION 'stop counted anonymous'; END IF;
+END $$; ROLLBACK;""")
+print('PASS stopped invitation gate denies anonymous count without mutation')
+
 # Actual concurrent PostgreSQL sessions; each statement commits independently.
 def attempt(_): return db("SELECT club_invite_private.take_anonymous_limit('ip',decode(repeat('66',32),'hex'),clock_timestamp())")
 with concurrent.futures.ThreadPoolExecutor(max_workers=15) as p: results=list(p.map(attempt,range(15)))

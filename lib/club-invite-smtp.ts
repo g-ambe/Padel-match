@@ -15,7 +15,7 @@ export function invitationMime(c:MailClaim,origin:string):string {
  if(![c.clubName,c.memberName,c.inviterName].every(n=>typeof n==="string"&&n.length>0&&n.length<=200&&!/[\u0000-\u001f\u007f-\u009f]/u.test(n)))throw Error("invalid names");
  const fragment=new URLSearchParams({invite:c.inviteId,generation:String(c.generation),secret:c.secret});
  const link=base.origin+"/profile/invitations/redeem#"+fragment.toString();
- const html=`<!doctype html><html lang="ja"><meta charset="utf-8"><body><h1>グループへの招待</h1><p>${escapeHtml(c.inviterName)}さんから、${escapeHtml(c.clubName)}へ招待されました。</p><p>対象：${escapeHtml(c.memberName)}</p><p><a href="${escapeHtml(link)}">招待を確認する</a></p><p>このリンクは本人専用です。第三者へ転送・共有しないでください。</p></body></html>`;
+ const html=`<!doctype html><html lang="ja"><meta charset="utf-8"><body><h1>グループへの招待</h1><p>${escapeHtml(c.inviterName)}さんから、${escapeHtml(c.clubName)}へ招待されました。</p><p>対象：${escapeHtml(c.memberName)}</p><p><a href="${escapeHtml(link)}">アカウントを作成する</a></p><p><a href="${escapeHtml(link)}">別のメールアドレスで既にアカウントをお持ちの方はこちらからログイン</a></p><p>このリンクは本人専用です。第三者へ転送・共有しないでください。</p></body></html>`;
  const body=base64(html).match(/.{1,76}/g)?.join("\r\n")??"";
  return `From: PADEL MATCH <${from}>\r\nTo: <${c.email}>\r\nSubject: =?UTF-8?B?${base64("パデルグループへの招待")}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${body}\r\n.\r\n`;
 }

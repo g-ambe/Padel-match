@@ -732,9 +732,8 @@ CREATE FUNCTION club_invite_private.recipient_matches(
  p_inv club_invite_private.invitations,p_actor uuid,p_digest bytea
 ) RETURNS boolean LANGUAGE sql STABLE SET search_path='' AS $$
  SELECT coalesce(p_actor IS NOT NULL AND p_digest IS NOT NULL AND
-   CASE WHEN p_inv.bound_auth_id IS NULL THEN p_digest=p_inv.email_digest
-     ELSE p_inv.bound_auth_id=p_actor AND p_inv.bound_email_digest=p_digest
-       AND p_inv.bound_generation=p_inv.generation END,false);
+   p_inv.bound_auth_id=p_actor AND p_inv.bound_email_digest=p_digest
+       AND p_inv.bound_generation=p_inv.generation,false);
 $$;
 
 -- Nonlocking preliminary identity for avoiding shared-lock acquisition by
@@ -920,11 +919,23 @@ BEGIN
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_hash:=club_invite_private.secret_hash(p_ticket);
  IF v_hash IS NULL THEN RETURN jsonb_build_object('status','not_found'); END IF;
- IF NOT (EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t WHERE t.ticket_digest=v_hash AND t.manager_auth_id=v_actor AND t.club_id=p_club AND t.member_id=p_member AND t.account_kind='registered' AND club_invite_private.manager_ok(v_actor,p_club,p_member))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ IF NOT (EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t WHERE t.ticket_digest=v_hash AND t.manager_auth_id=v_actor AND t.club_id=p_club AND t.member_id=p_member AND t.account_kind='registered' AND club_invite_private.manager_ok(v_actor,p_club,p_member)
+ AND t.email_digest=club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email))
+ AND ((t.consumed_at IS NULL AND t.expires_at>clock_timestamp())
+   OR (t.consumed_at IS NOT NULL AND t.consumed_operation_id=p_operation_id AND t.result_link_id IS NOT NULL
+     AND EXISTS(SELECT 1 FROM public.player_profile_link_requests r WHERE r.id=t.result_link_id
+       AND r.club_id=p_club AND r.source_club_member_id=p_member AND r.source_player_profile_id=t.source_profile_id
+       AND r.target_auth_user_id=t.target_auth_id AND r.requested_by_auth_user_id=v_actor))))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
  IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
- IF NOT (EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t WHERE t.ticket_digest=v_hash AND t.manager_auth_id=v_actor AND t.club_id=p_club AND t.member_id=p_member AND t.account_kind='registered' AND club_invite_private.manager_ok(v_actor,p_club,p_member))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ IF NOT (EXISTS(SELECT 1 FROM club_invite_private.lookup_tickets t WHERE t.ticket_digest=v_hash AND t.manager_auth_id=v_actor AND t.club_id=p_club AND t.member_id=p_member AND t.account_kind='registered' AND club_invite_private.manager_ok(v_actor,p_club,p_member)
+ AND t.email_digest=club_invite_private.email_hmac(club_invite_private.trim_invite_email(p_email))
+ AND ((t.consumed_at IS NULL AND t.expires_at>clock_timestamp())
+   OR (t.consumed_at IS NOT NULL AND t.consumed_operation_id=p_operation_id AND t.result_link_id IS NOT NULL
+     AND EXISTS(SELECT 1 FROM public.player_profile_link_requests r WHERE r.id=t.result_link_id
+       AND r.club_id=p_club AND r.source_club_member_id=p_member AND r.source_player_profile_id=t.source_profile_id
+       AND r.target_auth_user_id=t.target_auth_id AND r.requested_by_auth_user_id=v_actor))))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM club_invite_private.settle_scoped(p_member,NULL,NULL);
  SELECT * INTO v_t FROM club_invite_private.lookup_tickets t
  WHERE t.ticket_digest=v_hash AND t.manager_auth_id=v_actor
@@ -999,7 +1010,7 @@ BEGIN
  IF p_scope IS NULL OR p_scope NOT IN ('ip','invite') OR p_digest IS NULL
  OR octet_length(p_digest)<>32 OR p_now IS NULL THEN RETURN false; END IF;
  SELECT CASE WHEN p_scope='ip' THEN anonymous_ip_10m_limit ELSE anonymous_ref_10m_limit END
- INTO v_lim FROM club_invite_private.settings WHERE singleton AND send_enabled FOR SHARE;
+ INTO v_lim FROM club_invite_private.settings WHERE singleton AND send_enabled AND operations_enabled FOR SHARE;
  IF NOT FOUND OR v_lim IS NULL THEN RETURN false; END IF;
  INSERT INTO club_invite_private.anonymous_limits(scope,subject_digest,window_started_at,attempt_count)
  VALUES(p_scope,p_digest,p_now,1)
@@ -1541,8 +1552,7 @@ BEGIN
  JOIN public.club_members m ON m.id=i.member_id AND m.club_id=i.club_id
  JOIN public.player_profiles p ON p.id=i.source_profile_id AND m.player_profile_id=p.id
  WHERE i.status='pending' AND i.expires_at>clock_timestamp()
- AND ((i.bound_auth_id IS NULL AND i.email_digest=v_digest)
-   OR (i.bound_auth_id=v_actor AND i.bound_email_digest=v_digest AND i.bound_generation=i.generation))
+ AND i.bound_auth_id=v_actor AND i.bound_email_digest=v_digest AND i.bound_generation=i.generation
  AND club_invite_private.recipient_matches(i,v_actor,v_digest)
  AND club_invite_private.invite_usable(i,i.generation)
  AND c.visibility IN ('public','private');
@@ -1601,7 +1611,7 @@ CREATE FUNCTION public.preview_club_invite_rebind(
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE v_actor uuid:=auth.uid(); v_digest bytea; v_target uuid;
  v_i club_invite_private.invitations%ROWTYPE; v_secret_hash bytea; v_email text;
- v_current_email text; v_name text;
+ v_current_email text; v_name text; v_club_name text;
 BEGIN
  IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
@@ -1623,15 +1633,15 @@ BEGIN
  OR NOT club_invite_private.invite_usable(v_i,p_generation)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  IF club_invite_private.has_inflight(v_i.id) THEN RETURN jsonb_build_object('status','not_found'); END IF;
- IF v_digest=v_i.email_digest THEN RETURN jsonb_build_object('status','use_normal_invite'); END IF;
  v_email:=club_invite_private.decrypt_email(v_i.email_ciphertext,v_i.email_digest);
- SELECT u.email,p.display_name INTO v_current_email,v_name
+ SELECT u.email,p.display_name,c.name INTO v_current_email,v_name,v_club_name
  FROM auth.users u JOIN public.player_profiles p ON p.id=v_target
+ JOIN public.clubs c ON c.id=v_i.club_id
  WHERE u.id=v_actor AND p.linked_auth_user_id=v_actor AND p.is_active;
  IF NOT FOUND OR club_invite_private.email_hmac(v_current_email) IS DISTINCT FROM v_digest
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  RETURN jsonb_build_object('status','ok','invite_id',v_i.id,'generation',v_i.generation,
-  'original_email_masked',club_invite_private.mask_email(v_email),
+  'club_name',v_club_name,'original_email_masked',club_invite_private.mask_email(v_email),
   'current_account_email',v_current_email,'current_account_name',v_name,
   'account_review_token',encode(club_invite_private.request_fingerprint(jsonb_build_array(
     'rebind-preview-v1',v_i.id,v_i.generation,v_actor,v_target,encode(v_digest,'hex'),
@@ -1653,11 +1663,21 @@ BEGIN
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_hash:=club_invite_private.secret_hash(p_secret);
  IF v_hash IS NULL THEN RETURN jsonb_build_object('status','not_found'); END IF;
- IF NOT (EXISTS(SELECT 1 FROM club_invite_private.invitations i, LATERAL club_invite_private.recipient_identity_readonly(v_actor) r WHERE i.id=p_invite AND i.generation=p_generation AND ((i.bound_auth_id IS NULL AND i.status='pending' AND i.expires_at>clock_timestamp() AND i.recovery_digest=v_hash) OR (i.bound_auth_id=v_actor AND i.bound_generation=p_generation AND i.bind_operation_id=p_operation_id AND i.bound_email_digest=r.current_email_digest)))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ IF NOT (EXISTS(SELECT 1 FROM club_invite_private.invitations i, LATERAL club_invite_private.recipient_identity_readonly(v_actor) r WHERE i.id=p_invite AND i.generation=p_generation
+ AND p_account_review_token=encode(club_invite_private.request_fingerprint(jsonb_build_array(
+   'rebind-preview-v1',p_invite,p_generation,v_actor,r.canonical_id,encode(r.current_email_digest,'hex'),encode(v_hash,'hex'))),'hex')
+ AND ((i.bound_auth_id IS NULL AND i.status='pending' AND i.expires_at>clock_timestamp() AND i.recovery_digest=v_hash) OR (i.bound_auth_id=v_actor AND i.bound_generation=p_generation AND i.bind_operation_id=p_operation_id AND i.bound_email_digest=r.current_email_digest
+ AND i.bind_request_digest=club_invite_private.request_fingerprint(jsonb_build_array('rebind',p_operation_id,
+ p_invite,p_generation,v_actor,encode(r.current_email_digest,'hex'),encode(v_hash,'hex'),true,p_account_review_token)))))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
  IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
- IF NOT (EXISTS(SELECT 1 FROM club_invite_private.invitations i, LATERAL club_invite_private.recipient_identity_readonly(v_actor) r WHERE i.id=p_invite AND i.generation=p_generation AND ((i.bound_auth_id IS NULL AND i.status='pending' AND i.expires_at>clock_timestamp() AND i.recovery_digest=v_hash) OR (i.bound_auth_id=v_actor AND i.bound_generation=p_generation AND i.bind_operation_id=p_operation_id AND i.bound_email_digest=r.current_email_digest)))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ IF NOT (EXISTS(SELECT 1 FROM club_invite_private.invitations i, LATERAL club_invite_private.recipient_identity_readonly(v_actor) r WHERE i.id=p_invite AND i.generation=p_generation
+ AND p_account_review_token=encode(club_invite_private.request_fingerprint(jsonb_build_array(
+   'rebind-preview-v1',p_invite,p_generation,v_actor,r.canonical_id,encode(r.current_email_digest,'hex'),encode(v_hash,'hex'))),'hex')
+ AND ((i.bound_auth_id IS NULL AND i.status='pending' AND i.expires_at>clock_timestamp() AND i.recovery_digest=v_hash) OR (i.bound_auth_id=v_actor AND i.bound_generation=p_generation AND i.bind_operation_id=p_operation_id AND i.bound_email_digest=r.current_email_digest
+ AND i.bind_request_digest=club_invite_private.request_fingerprint(jsonb_build_array('rebind',p_operation_id,
+ p_invite,p_generation,v_actor,encode(r.current_email_digest,'hex'),encode(v_hash,'hex'),true,p_account_review_token)))))) THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM club_invite_private.settle_scoped(NULL,p_invite,NULL);
  SELECT canonical_id,current_email_digest INTO v_target,v_digest
  FROM club_invite_private.recipient_identity(v_actor);
@@ -1678,7 +1698,7 @@ BEGIN
   RETURN jsonb_build_object('status','not_found');
  END IF;
  IF club_invite_private.operation_taken(p_operation_id)
- OR v_i.recovery_digest IS DISTINCT FROM v_hash OR v_i.email_digest=v_digest
+ OR v_i.recovery_digest IS DISTINCT FROM v_hash
  OR NOT club_invite_private.invite_usable(v_i,p_generation)
  OR club_invite_private.has_inflight(v_i.id)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
@@ -1786,6 +1806,40 @@ CREATE TRIGGER club_invite_guard_registered_merge
 REVOKE ALL ON FUNCTION club_invite_private.guard_registered_invite_merge()
  FROM PUBLIC,anon,authenticated,service_role;
 
+-- Read-only preflight; the locked approval still repeats all checks.
+-- scoped_preview and its dependencies are STABLE read-only functions in the
+-- separately fingerprinted baseline. Exact successful retries use the saved
+-- operation fingerprint and do not need the now-merged source preview.
+CREATE FUNCTION club_invite_private.precheck_accept(
+ p_actor uuid,p_invite uuid,p_generation integer,p_operation uuid,p_review text,
+ p_expected_name text,p_visibility text,p_name text,p_public boolean
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE i club_invite_private.invitations%ROWTYPE; target uuid; digest bytea;
+ v_preview jsonb; request_digest bytea;
+BEGIN
+ SELECT * INTO i FROM club_invite_private.invitations WHERE id=p_invite AND generation=p_generation;
+ IF NOT FOUND THEN RETURN false; END IF;
+ SELECT canonical_id,current_email_digest INTO target,digest FROM club_invite_private.recipient_identity_readonly(p_actor);
+ IF NOT FOUND OR NOT club_invite_private.recipient_matches(i,p_actor,digest) THEN RETURN false; END IF;
+ request_digest:=club_invite_private.request_fingerprint(jsonb_build_array('accept',p_invite,p_generation,p_operation,p_actor,
+  encode(digest,'hex'),p_review,p_expected_name,p_visibility,p_name,p_public,true));
+ IF i.status='approved' THEN
+  RETURN i.recipient_auth_id=p_actor AND i.decision_operation_id=p_operation AND i.decision_request_digest=request_digest
+   AND EXISTS(SELECT 1 FROM public.player_profile_merges m WHERE m.link_request_id=i.link_request_id
+    AND m.target_auth_user_id=p_actor AND m.target_player_profile_id=target AND m.club_id=i.club_id AND m.restored_at IS NULL);
+ END IF;
+ IF NOT club_invite_private.invite_usable(i,p_generation) OR club_invite_private.has_inflight(i.id)
+ OR NOT EXISTS(SELECT 1 FROM public.clubs c JOIN public.club_members m ON m.club_id=c.id
+   WHERE c.id=i.club_id AND c.visibility=p_visibility AND c.is_active AND NOT coalesce(c.is_deleted,false)
+    AND m.id=i.member_id AND m.player_profile_id=i.source_profile_id AND m.club_display_name IS NOT DISTINCT FROM p_expected_name)
+ THEN RETURN false; END IF;
+ v_preview:=profile_link_private.scoped_preview(i.source_profile_id,p_actor,i.club_id);
+ RETURN coalesce(v_preview->>'review_token'=p_review AND v_preview->>'target_profile_id'=target::text,false);
+EXCEPTION WHEN OTHERS THEN RETURN false;
+END $$;
+REVOKE ALL ON FUNCTION club_invite_private.precheck_accept(uuid,uuid,integer,uuid,text,text,text,text,boolean)
+ FROM PUBLIC,anon,authenticated,service_role;
+
 CREATE FUNCTION public.accept_my_club_invite(
  p_invite uuid,p_generation integer,p_operation_id uuid,
  p_review_token text,p_expected_club_display_name text,p_expected_visibility text,
@@ -1806,11 +1860,11 @@ BEGIN
  OR p_expected_visibility IS NULL OR p_expected_visibility NOT IN ('public','private')
  OR (p_expected_visibility='private' AND p_public_confirmation)
  THEN RETURN jsonb_build_object('status','invalid'); END IF;
- IF NOT (club_invite_private.precheck_recipient(v_actor,p_invite,p_generation)) THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ IF NOT club_invite_private.precheck_accept(v_actor,p_invite,p_generation,p_operation_id,p_review_token,p_expected_club_display_name,p_expected_visibility,p_club_display_name,p_public_confirmation) THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
  IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
- IF NOT (club_invite_private.precheck_recipient(v_actor,p_invite,p_generation)) THEN RETURN jsonb_build_object('status','not_found'); END IF;
+ IF NOT club_invite_private.precheck_accept(v_actor,p_invite,p_generation,p_operation_id,p_review_token,p_expected_club_display_name,p_expected_visibility,p_club_display_name,p_public_confirmation) THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM club_invite_private.settle_scoped(NULL,p_invite,NULL);
  SELECT * INTO v_i FROM club_invite_private.invitations WHERE id=p_invite FOR UPDATE;
  IF NOT FOUND OR v_i.generation IS DISTINCT FROM p_generation

@@ -12,7 +12,7 @@ h=enc(json.dumps({'alg':'HS256','typ':'JWT'}).encode());p=enc(json.dumps({'role'
 args={'p_actor':mgr,'p_club':club,'p_member':member,'p_operation_id':op,'p_ticket':ticket,'p_email':mail}
 status,d=http(R,'/rpc/reserve_club_invite_send',args,out_token);assert status in (401,403),status
 status,d=http(R,'/rpc/reserve_club_invite_send',args,service);assert status==200 and d.get('status')=='reserved',(status,d);inv=d['invite_id'];gen=d['generation']
-status,d=http(R,'/rpc/claim_club_invite_send',{'p_operation_id':op},service);assert status==200 and d.get('status')=='claimed',(status,d)
+status,d=http(R,'/rpc/claim_club_invite_send',{'p_operation_id':op},service);assert status==200 and d.get('status')=='claimed',(status,d);secret=d['secret']
 status,d=http(R,'/rpc/finalize_club_invite_send',{'p_operation_id':op,'p_generation':gen,'p_result':'sent','p_failure_code':None},service);assert status==200 and d.get('status')=='sent',(status,d)
 uid=signup(mail);status,_=login(mail);assert status in (400,401,403),status
 confirm(mail);status,s=login(mail);assert status==200;token=s['access_token']
@@ -20,6 +20,11 @@ assert re.fullmatch('[a-f0-9-]{36}',uid)
 sql="INSERT INTO public.profiles(id,display_name,email) VALUES('%s','本人','%s'); INSERT INTO public.player_profiles(id,linked_auth_user_id,display_name) VALUES('20000000-0000-4000-8000-000000000098','%s','本人');"%(uid,mail,uid)
 r=subprocess.run(['docker','--host=unix:///var/run/docker.sock','exec','-i',D,'psql','-X','-U','postgres','-d','postgres','-q','-v','ON_ERROR_STOP=1','-f','-'],input=sql,text=True,capture_output=True);assert r.returncode==0,r.stderr
 status,d=http(R,'/rpc/preview_my_club_invite',{'p_invite':inv,'p_generation':gen},out_token);assert status==200 and d.get('status')=='not_found',(status,d)
+status,d=http(R,'/rpc/preview_my_club_invite',{'p_invite':inv,'p_generation':gen},token);assert status==200 and d.get('status')=='not_found',(status,d)
+link={'p_invite':inv,'p_generation':gen,'p_secret':secret}
+status,pv=http(R,'/rpc/preview_club_invite_rebind',link,token);assert status==200 and pv.get('status')=='ok',(status,pv)
+bind={'p_operation_id':str(uuid.uuid4()),**link,'p_consent':True,'p_account_review_token':pv['account_review_token']}
+status,bound=http(R,'/rpc/rebind_club_invite',bind,token);assert status==200 and bound.get('status')=='rebound',(status,bound)
 status,d=http(R,'/rpc/preview_my_club_invite',{'p_invite':inv,'p_generation':gen},token);assert status==200 and d.get('status')=='ok',(status,d)
 args={'p_invite':inv,'p_generation':gen,'p_operation_id':str(uuid.uuid4()),'p_review_token':d['review_token'],'p_expected_club_display_name':d.get('group_display_name_current'),'p_expected_visibility':d['group_visibility'],'p_club_display_name':'新規本人','p_public_confirmation':True,'p_inheritance_consent':True}
 status,d=http(R,'/rpc/accept_my_club_invite',args,token);assert status==200 and d.get('status')=='approved',(status,d)

@@ -36,7 +36,7 @@ if os.environ.get('TASK0802_FORMAL') == '1':
  print('PASS synthetic baseline prepared for formal candidate')
  raise SystemExit(0)
 candidate=P/'maintenance/club-invitations/04_integrated_review_candidate.sql'
-assert hashlib.sha256(candidate.read_bytes()).hexdigest()=='f196ba9ad71d8c3a20e332e2bcd380523f5ec25e82870edc1e861d61e2575f40', 'candidate changed; review required'
+assert hashlib.sha256(candidate.read_bytes()).hexdigest()=='9ea87f95d9df640110e764227f94ce148b4333fdae8ec42dc7cde9fbd0393a3e', 'candidate changed; review required'
 c=candidate.read_text();assert c.count('ROLLBACK;')==1
 sql("SET padel.invite_review_isolated='synthetic-only';\n"+c.replace('ROLLBACK;','COMMIT;'))
 sql("ALTER TABLE club_invite_private.settings DROP CONSTRAINT club_invite_review_send_off; UPDATE club_invite_private.settings SET send_enabled=true; SELECT club_invite_private.set_operations_enabled(true); INSERT INTO vault.decrypted_secrets VALUES ('padel_club_invite_hmac_v1',encode(decode(repeat('11',32),'hex'),'base64')),('padel_club_invite_encryption_v1',encode(decode(repeat('22',32),'hex'),'base64')); CREATE ROLE authenticator LOGIN PASSWORD 'fake-postgrest-password' NOINHERIT; GRANT anon,authenticated,service_role TO authenticator; GRANT USAGE ON SCHEMA public TO anon,authenticated,service_role;")

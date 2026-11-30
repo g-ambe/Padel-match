@@ -28,6 +28,14 @@ print('PASS unregistered / confirmed / outsider confirmation resend denied',flus
 print('PASS local Auth confirmation resend / Mailpit / single operation replay / confirmed login',flush=True)
 sql="INSERT INTO public.profiles(id,display_name,email) VALUES('%s','本人','%s'); INSERT INTO public.player_profiles(id,linked_auth_user_id,display_name) VALUES('20000000-0000-4000-8000-000000000098','%s','本人');"%(uid,mail,uid)
 r=subprocess.run(['docker','--host=unix:///var/run/docker.sock','exec','-i',D,'psql','-X','-U','postgres','-d','postgres','-q','-v','ON_ERROR_STOP=1','-f','-'],input=sql,text=True,capture_output=True);assert r.returncode==0,r.stderr
+# Matching email is insufficient: the bearer must be bound before listing.
+link_same={'p_invite':sent['invite'],'p_generation':sent['generation'],'p_secret':sent['secret']}
+status,unbound=http(R,'/rpc/list_my_club_invites',{},session['access_token']);assert status==200 and not any(i['invite_id']==sent['invite'] for i in unbound.get('invitations',[]))
+status,pv=http(R,'/rpc/preview_club_invite_rebind',link_same,session['access_token']);assert status==200 and pv.get('status')=='ok' and pv.get('club_name'),(status,pv)
+bind_same={'p_operation_id':str(uuid.uuid4()),**link_same,'p_consent':True,'p_account_review_token':pv['account_review_token']}
+status,bound=http(R,'/rpc/rebind_club_invite',bind_same,session['access_token']);assert status==200 and bound.get('status')=='rebound',(status,bound)
+status,replay=http(R,'/rpc/rebind_club_invite',bind_same,session['access_token']);assert status==200 and replay.get('status')=='rebound',(status,replay)
+status,stale=http(R,'/rpc/preview_club_invite_rebind',link_same,session['access_token']);assert status==200 and stale.get('status')=='not_found',(status,stale)
 result=node({'mode':'accept','token':session['access_token'],'other':out_token,'invite':sent['invite'],'operation':str(uuid.uuid4())});assert result['status']=='approved'
 print('PASS app wrappers: local Auth/PostgREST, mock delivery once, wrong recipient denial, consent and approval',flush=True)
 

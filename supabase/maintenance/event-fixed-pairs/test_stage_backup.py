@@ -92,6 +92,22 @@ class StageGuardTests(unittest.TestCase):
                 s.validate_restore_root(root)
 
 
+    def test_cli_v3_project_id_is_not_truncated(self):
+        ids={s.new_restore_project() for _ in range(100)}
+        self.assertEqual(len(ids),100)
+        for project in ids:
+            self.assertRegex(project,r"^padel_stage_[0-9a-f]{24}$")
+            self.assertLessEqual(len(project),40)
+
+    def test_cli_project_id_pinned_and_restored(self):
+        with patch.dict(os.environ,{"SUPABASE_PROJECT_ID":"other-local-project"}), patch.object(b,"PROJECT","padel_stage_"+"0"*24), patch.object(b,"start_isolated_database",side_effect=lambda root: os.environ["SUPABASE_PROJECT_ID"]):
+            self.assertEqual(s.start_stage_isolated_database(Path("/synthetic")),b.PROJECT)
+            self.assertEqual(os.environ["SUPABASE_PROJECT_ID"],"other-local-project")
+        with patch.dict(os.environ,{"SUPABASE_EXPERIMENTAL_STACK":"1"}), patch.object(b,"start_isolated_database") as start:
+            with self.assertRaises(b.BackupError):
+                s.start_stage_isolated_database(Path("/synthetic"))
+            start.assert_not_called()
+
     def test_cleanup_removes_anonymous_volumes_with_containers(self):
         project="synthetic_project"
         name="supabase_db_"+project

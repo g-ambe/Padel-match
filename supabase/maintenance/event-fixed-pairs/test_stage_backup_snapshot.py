@@ -94,11 +94,11 @@ SELECT 'synthetic-'||lpad(n::text,3,'0'),'fixture',ARRAY['-- synthetic'] FROM ge
     def test_actual_local_supabase_start_and_cleanup(self):
         # Exercise the real Stage restore startup path separately from the
         # synthetic dump fixture, without loading real or synthetic Auth rows.
-        project="padel_stage_backup_restore_"+uuid.uuid4().hex
+        project=s.new_restore_project()
         with tempfile.TemporaryDirectory(prefix="padel-stage-startup-") as tmp, patch.object(b,"PROJECT",project):
             self.assertFalse(any(s.project_objects(k,project) for k in ("container","volume","network")))
             try:
-                target=b.start_isolated_database(Path(tmp))
+                target=s.start_stage_isolated_database(Path(tmp))
                 self.assertEqual(target.container,"supabase_db_"+project)
                 self.assertEqual(target.query("SELECT to_json(current_setting('server_version_num')::int / 10000)"),17)
                 networks=json.loads(b.run(b.DOCKER+["inspect",target.container,"--format","{{json .NetworkSettings.Networks}}"],phase="synthetic_isolated_network"))

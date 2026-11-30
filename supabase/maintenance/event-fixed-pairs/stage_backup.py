@@ -168,19 +168,41 @@ def validate_restore_root(root):
         raise b.BackupError("stage_restore_files_must_be_regular")
 
 
+def new_restore_project():
+    # CLI v3.0.0 sanitizes project IDs to at most 40 characters.
+    # Keep all 96 random bits in the actual Docker resource names.
+    return "padel_stage_"+uuid.uuid4().hex[:24]
+
+
+def start_stage_isolated_database(root):
+    # v3 environment values override config.toml. Pin the same local ID in
+    # both places, and reject experimental stack mode rather than guessing.
+    if os.environ.get("SUPABASE_EXPERIMENTAL_STACK"):
+        raise b.BackupError("stage_experimental_stack_not_supported")
+    previous = os.environ.get("SUPABASE_PROJECT_ID")
+    os.environ["SUPABASE_PROJECT_ID"] = b.PROJECT
+    try:
+        return b.start_isolated_database(root)
+    finally:
+        if previous is None:
+            os.environ.pop("SUPABASE_PROJECT_ID", None)
+        else:
+            os.environ["SUPABASE_PROJECT_ID"] = previous
+
+
 def restore():
     b.passphrase()
     root = b.workdir()
     validate_restore_root(root)
     check_archive(root)
     # No caller-chosen container, and no reuse of an existing restore project.
-    project = "padel_stage_backup_restore_"+uuid.uuid4().hex
+    project = new_restore_project()
     if any(project_objects(kind, project) for kind in ("container","volume","network")):
         raise b.BackupError("stage_restore_project_exists")
     b.PROJECT = project
     try:
         files, manifest = b.unpack(root)
-        target = b.start_isolated_database(root)
+        target = start_stage_isolated_database(root)
         result = b.restore_files(target, files, manifest)
     finally:
         try:

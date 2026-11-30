@@ -17,3 +17,6 @@ backup jobで暗号化アーカイブのみ stage-db-backup-* のDraft Release�
 
 ## 合成CI（実Secrets登録前）
 PR #273の更新時は `stage_isolated_checks` のみ起動する。既存probe・backupの単体試験、Stage guard、実PG17の架空データからStage adapter→同一snapshot→CLI/pg_dump→GPG→別のnetworkなしPG17復元→厳密照合・清掃を確認。接続/TLSは合成source用に差し替え、本番/Stageへの通信なし。加えて実Supabase CLIによる隔離DB起動・外向き通信遮断・清掃を別試験する。PR用jobにSecrets/Environment/書込権限なし。実クラウドの復元結果とは区別する。コンテナ削除は `docker rm -f -v` で匿名volumeも削除し、専用project名に紐づく残留を検査する。検証失敗時にはDraft Releaseを未完了と記録し、成功扱いしない。
+
+## CLI v3.0.0識別子制約
+初回CIの `isolated_network_inventory_failed` に対応。固定CLI v3.0.0の `apps/cli/src/shared/config/project-id.ts` は `MAX_PROJECT_ID_LENGTH = 40`、`docker-ids.ts` はsanitize後のproject IDをコンテナ名に使用する。Stageの従来59文字のIDを `padel_stage_` + 24 hex（合計36文字）へ変更し、ローカル起動時に `SUPABASE_PROJECT_ID` とconfigのIDを一致させる。実験的stack modeは拒否。既存本番エンジンは不変。ネットワーク遮断確認は維持する。初回CIでは本番既存11+11、Stage guard7件、合成PG roundtripはPASS、実CLI起動後のinspectのみFAIL。修正後CIの成功が必要。

@@ -28,6 +28,8 @@ for expected in (first,second):
  status,bound=http(R,'/rpc/rebind_club_invite',binding,token);assert status==200 and bound.get('status')=='rebound',(status,bound)
  assert db("SELECT expires_at::text FROM club_invite_private.invitations WHERE id='%s'"%expected['invite'])==expires
 assert db('SELECT count(*) FROM public.notifications')==notices
+assert db("SELECT player_profile_id::text FROM public.club_members WHERE id='%s'"%member)==source
+assert db("SELECT player_profile_id::text FROM public.club_members WHERE id='%s'"%member2)==source2
 status,lst=http(R,'/rpc/list_my_club_invites',{},token);assert status==200 and {x['invite_id'] for x in lst['invitations']}=={first['invite'],second['invite']}
 status,bad=http(R,'/rpc/reject_my_club_invite',{'p_invite':second['invite'],'p_generation':second['generation'],'p_operation_id':str(uuid.uuid4())},out_token);assert status==200 and bad.get('status')!='rejected'
 status,rejected=http(R,'/rpc/reject_my_club_invite',{'p_invite':second['invite'],'p_generation':second['generation'],'p_operation_id':str(uuid.uuid4())},token);assert status==200 and rejected.get('status')=='rejected'

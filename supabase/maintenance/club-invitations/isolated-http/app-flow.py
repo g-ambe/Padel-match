@@ -31,6 +31,8 @@ r=subprocess.run(['docker','--host=unix:///var/run/docker.sock','exec','-i',D,'p
 # Matching email is insufficient: the bearer must be bound before listing.
 link_same={'p_invite':sent['invite'],'p_generation':sent['generation'],'p_secret':sent['secret']}
 status,unbound=http(R,'/rpc/list_my_club_invites',{},session['access_token']);assert status==200 and not any(i['invite_id']==sent['invite'] for i in unbound.get('invitations',[]))
+status,denied=http(R,'/rpc/preview_my_club_invite',{'p_invite':sent['invite'],'p_generation':sent['generation']},session['access_token']);assert status==200 and denied.get('status')=='not_found'
+status,denied=http(R,'/rpc/preview_my_club_invite',{'p_invite':sent['invite'],'p_generation':sent['generation']},out_token);assert status==200 and denied.get('status')=='not_found'
 status,pv=http(R,'/rpc/preview_club_invite_rebind',link_same,session['access_token']);assert status==200 and pv.get('status')=='ok' and pv.get('club_name'),(status,pv)
 bind_same={'p_operation_id':str(uuid.uuid4()),**link_same,'p_consent':True,'p_account_review_token':pv['account_review_token']}
 status,bound=http(R,'/rpc/rebind_club_invite',bind_same,session['access_token']);assert status==200 and bound.get('status')=='rebound',(status,bound)

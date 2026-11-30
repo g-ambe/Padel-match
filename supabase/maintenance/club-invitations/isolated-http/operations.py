@@ -26,6 +26,22 @@ DO $$ DECLARE d bytea:=decode(repeat('ef',32),'hex'); BEGIN
  IF EXISTS(SELECT 1 FROM club_invite_private.anonymous_limits WHERE subject_digest=d) THEN RAISE EXCEPTION 'stop counted anonymous'; END IF;
 END $$; ROLLBACK;""")
 print('PASS stopped invitation gate denies anonymous count without mutation')
+# A limiter that began before the stop waits for the settings row and must
+# re-evaluate operations_enabled after the stop commits.
+stopper=subprocess.Popen(['docker','--host=unix:///var/run/docker.sock','exec','-e','PGAPPNAME=task0802_anon_stop',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-c',"BEGIN; UPDATE club_invite_private.settings SET operations_enabled=false; SELECT pg_sleep(4); COMMIT;"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+try:
+ for _ in range(60):
+  if db("SELECT count(*) FROM pg_stat_activity WHERE application_name='task0802_anon_stop' AND wait_event='PgSleep'")=='1':break
+  time.sleep(.1)
+ else:raise AssertionError('stop fixture not ready')
+ result=db("SELECT club_invite_private.take_anonymous_limit('ip',decode(repeat('ee',32),'hex'),clock_timestamp())")
+ assert result=='f',result
+ assert db("SELECT count(*) FROM club_invite_private.anonymous_limits WHERE subject_digest=decode(repeat('ee',32),'hex')")=='0'
+finally:
+ stopper.wait(timeout=8)
+ db("SELECT club_invite_private.set_operations_enabled(true)")
+print('PASS in-flight anonymous limiter rechecks after concurrent stop')
+
 
 # Actual concurrent PostgreSQL sessions; each statement commits independently.
 def attempt(_): return db("SELECT club_invite_private.take_anonymous_limit('ip',decode(repeat('66',32),'hex'),clock_timestamp())")

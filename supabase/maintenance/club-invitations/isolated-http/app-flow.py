@@ -54,7 +54,16 @@ try:
   assert status==200 and denied.get('status')=='not_found' and elapsed<2,(path,status,elapsed,denied)
 finally:locker.wait(timeout=10)
 print('PASS invalid rebind and acceptance tokens avoid held shared lock',flush=True)
-result=node({'mode':'accept','token':session['access_token'],'other':out_token,'invite':sent['invite'],'operation':str(uuid.uuid4())});assert result['status']=='approved'
+accept_operation=str(uuid.uuid4())
+result=node({'mode':'accept','token':session['access_token'],'other':out_token,'invite':sent['invite'],'operation':accept_operation});assert result['status']=='approved'
+# A completed exact retry stays valid after expiry without a new merge.
+cmd="UPDATE club_invite_private.invitations SET created_at=clock_timestamp()-interval '3 minutes',bound_at=clock_timestamp()-interval '2 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE id='%s'"%sent['invite']
+r=subprocess.run(['docker','--host=unix:///var/run/docker.sock','exec',D,'psql','-X','-U','postgres','-d','postgres','-q','-v','ON_ERROR_STOP=1','-c',cmd],capture_output=True,text=True);assert r.returncode==0,r.stderr
+same={**invalid_accept,'p_operation_id':accept_operation,'p_review_token':view['review_token']}
+status,replayed=http(R,'/rpc/accept_my_club_invite',same,session['access_token']);assert status==200 and replayed.get('status')=='approved',(status,replayed)
+changed={**same,'p_club_display_name':'別の名前'}
+status,denied=http(R,'/rpc/accept_my_club_invite',changed,session['access_token']);assert status==200 and denied.get('status')=='not_found',(status,denied)
+print('PASS exact approved operation replay after expiry; modified replay denied',flush=True)
 print('PASS app wrappers: local Auth/PostgREST, mock delivery once, wrong recipient denial, consent and approval',flush=True)
 
 # Another synthetic invitation is rebound to an existing, differently

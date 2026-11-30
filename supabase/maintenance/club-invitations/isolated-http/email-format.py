@@ -5,6 +5,18 @@ exec((H/'auth-check.py').read_text().split("args={'p_club':club")[0])
 exec((H/'unregistered.py').read_text().split("status,d=http(R,'/rpc/reserve_club_invite_send'")[0])
 def db(sql):
  r=subprocess.run(['docker','--host=unix:///var/run/docker.sock','exec','-i',D,'psql','-X','-U','postgres','-d','postgres','-qAt','-v','ON_ERROR_STOP=1','-f','-'],input=sql,text=True,capture_output=True);assert r.returncode==0,r.stderr;return r.stdout.strip()
+# The private owner-only gate starts closed in the candidate.  This test
+# temporarily closes it again in the isolated fixture and verifies direct RPCs.
+db("SELECT club_invite_private.set_operations_enabled(false)")
+status,disabled=http(R,'/rpc/check_club_invite_account',{'p_club':club,'p_member':member,'p_email':'person@example.test'},mgr_token)
+assert status==200 and disabled.get('status')=='unavailable',(status,disabled)
+status,disabled=http(R,'/rpc/list_my_club_invites',{},mgr_token)
+assert status==200 and disabled.get('status')=='unavailable',(status,disabled)
+status,disabled=http(R,'/rpc/claim_club_invite_send',{'p_operation_id':str(uuid.uuid4())},service)
+assert status==200 and disabled.get('status')=='unavailable',(status,disabled)
+assert db("SELECT has_function_privilege('authenticated','club_invite_private.set_operations_enabled(boolean)','EXECUTE') OR has_function_privilege('service_role','club_invite_private.set_operations_enabled(boolean)','EXECUTE')")=='f'
+db("SELECT club_invite_private.set_operations_enabled(true)")
+print('PASS owner-only invitation gate denies direct public/service RPCs in isolated DB',flush=True)
 valid=['a@example.com','First.Last+tag@example.co.jp','user@xn--e1afmkfd.xn--p1ai']
 invalid=['K@example.com','İ@example.com','利用者@example.com','a@例え.jp','a..b@example.com','.a@example.com','a@example..com','a@-test.com','a@test-.com','a@localhost','a b@example.com','a'*65+'@example.com','a@'+'x'*64+'.com']
 for address in valid+invalid:
@@ -23,7 +35,10 @@ request=dict(args,p_email=padded,p_ticket=result['ticket'],p_operation_id=str(uu
 status,result=http(R,'/rpc/claim_club_invite_send',{'p_operation_id':request['p_operation_id']},service);assert status==200 and result.get('status')=='claimed' and result.get('email')=='USER@XN--E1AFMKFD.XN--P1AI'
 # Supported Punycode resend retains the existing generation/claim flow.
 invite_id=db("SELECT id::text FROM club_invite_private.invitations WHERE member_id='%s' ORDER BY created_at DESC LIMIT 1"%member)
+db("SELECT club_invite_private.set_operations_enabled(false)")
 status,result=http(R,'/rpc/finalize_club_invite_send',{'p_operation_id':request['p_operation_id'],'p_generation':1,'p_result':'sent','p_failure_code':None},service);assert status==200 and result.get('status')=='sent'
+db("SELECT club_invite_private.set_operations_enabled(true)")
+print('PASS already claimed synthetic delivery can finalize while operations are disabled',flush=True)
 db("UPDATE club_invite_private.send_attempts SET reserved_at=clock_timestamp()-interval '61 seconds' WHERE invite_id='%s'"%invite_id)
 resend={'p_actor':mgr,'p_mode':'manager','p_invite':invite_id,'p_generation':1,'p_operation_id':str(uuid.uuid4()),'p_kind':'group_invite','p_secret':None,'p_ip_digest':None}
 status,result=http(R,'/rpc/reserve_club_invite_resend',resend,service);assert status==200 and result.get('status')=='reserved' and result.get('generation')==2,(status,result)
@@ -53,6 +68,16 @@ status,denied=http(R,'/rpc/consume_club_invite_lookup',consume,mgr_token);assert
 assert db('SELECT count(*) FROM public.player_profile_link_requests')==before_links
 consume['p_email']='  RECIPIENT-0802@example.test  '
 status,accepted=http(R,'/rpc/consume_club_invite_lookup',consume,mgr_token);assert status==200 and accepted.get('status')=='requested',(status,accepted.get('status'))
+# A registered-invitation marker must block only its merge when stopped.
+status,details=http(R,'/rpc/get_player_profile_link_request',{'p_request_id':accepted['link_id']},tokens[recipient]);assert status==200 and details.get('review_token')
+review={'p_request_id':accepted['link_id'],'p_review_token':details['review_token'],'p_club_display_name':'架空本人','p_expected_club_display_name':None,'p_public_confirmation':True}
+before_merges=db('SELECT count(*) FROM public.player_profile_merges')
+db("SELECT club_invite_private.set_operations_enabled(false)")
+status,blocked=http(R,'/rpc/review_player_profile_link_named',review,tokens[recipient]);assert status>=400 or blocked.get('status')!='approved',(status,blocked)
+assert db('SELECT count(*) FROM public.player_profile_merges')==before_merges
+db("SELECT club_invite_private.set_operations_enabled(true)")
+status,allowed=http(R,'/rpc/review_player_profile_link_named',review,tokens[recipient]);assert status==200 and allowed.get('status')=='approved',(status,allowed)
+print('PASS invitation-marked existing link blocked during gate stop and succeeds after resume',flush=True)
 print('PASS existing registered ticket rejects non-ASCII original without consuming, ASCII case and outer spaces link correctly',flush=True)
 # A previously issued ticket can be replayed only with a currently acceptable
 # original; the normalized digest itself cannot prove the historical original.

@@ -14,7 +14,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "05_formal_install_CANDIDATE.sql"
-SOURCE_SHA256 = "690272f94366da03a18b87e258288879afd48426296d9ec6c1458464f535f6c3"
+SOURCE_SHA256 = "8e5e77454ce3c9ddccdf36a745a3a1b2c01ffd83de082a77dc110f30123f7ccf"
 NAME = "task08_club_invitations"
 BASELINE = (
     ("0047", "event_result_video"),

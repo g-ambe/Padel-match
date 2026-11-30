@@ -228,10 +228,24 @@ CREATE TABLE club_invite_private.lookup_limits (
 CREATE TABLE club_invite_private.settings (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
   send_enabled boolean NOT NULL DEFAULT false,
+  operations_enabled boolean NOT NULL DEFAULT false,
   global_24h_limit integer CHECK (global_24h_limit>0),
   CHECK (NOT send_enabled OR global_24h_limit IS NOT NULL)
 );
 INSERT INTO club_invite_private.settings(singleton, global_24h_limit) VALUES(true, 200);
+
+-- Owner-only switch; lock before the settings row to match invitation writes.
+-- Enabling operations does not enable the separately hard-disabled delivery.
+CREATE FUNCTION club_invite_private.set_operations_enabled(p_enabled boolean)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+BEGIN
+ IF p_enabled IS NULL THEN RAISE SQLSTATE '22023' USING MESSAGE='Invalid invitation state'; END IF;
+ PERFORM profile_link_private.serialize_operations();
+ UPDATE club_invite_private.settings SET operations_enabled=p_enabled WHERE singleton;
+ IF NOT FOUND THEN RAISE SQLSTATE 'PT503' USING MESSAGE='Invitation configuration unavailable'; END IF;
+END $$;
+REVOKE ALL ON FUNCTION club_invite_private.set_operations_enabled(boolean)
+ FROM PUBLIC,anon,authenticated,service_role;
 ALTER TABLE club_invite_private.lookup_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE club_invite_private.settings ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON SCHEMA club_invite_private FROM PUBLIC,anon,authenticated,service_role;
@@ -414,12 +428,19 @@ BEGIN
           AND p_failure_code IN ('smtp_rejected','pre_data_failure','auth_rejected'))
       OR (p_result='unknown' AND p_failure_code IS NOT DISTINCT FROM 'uncertain')
     ) THEN RAISE SQLSTATE '22023' USING MESSAGE='Invalid delivery result'; END IF;
+  -- Invalid operation IDs must not take the shared lock. Only a prior
+  -- claim may be finalized while invitation operations are stopped.
+  IF NOT EXISTS(SELECT 1 FROM club_invite_private.send_attempts
+      WHERE operation_id=p_operation_id AND generation=p_generation)
+  THEN RETURN jsonb_build_object('status','not_found'); END IF;
   PERFORM profile_link_private.serialize_operations();
-  PERFORM club_invite_private.settle_stale();
   v_now:=clock_timestamp();
   SELECT * INTO v_attempt FROM club_invite_private.send_attempts
    WHERE operation_id=p_operation_id AND generation=p_generation FOR UPDATE;
   IF NOT FOUND THEN RETURN jsonb_build_object('status','not_found'); END IF;
+  IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+     AND v_attempt.claimed_at IS NULL
+  THEN RETURN jsonb_build_object('status','unavailable'); END IF;
   IF v_attempt.status<>'sending' THEN
     RETURN jsonb_build_object('status',v_attempt.status,'updated',false);
   END IF;
@@ -735,9 +756,13 @@ RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE v_actor uuid:=auth.uid(); v_source uuid; v_email text; v_now timestamptz;
  v_kind text; v_target uuid; v_secret text; v_digest bytea;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR NOT club_invite_private.manager_ok(v_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF NOT club_invite_private.manager_ok(v_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_now:=clock_timestamp();
@@ -787,6 +812,8 @@ CREATE FUNCTION public.consume_club_invite_lookup(
 DECLARE v_actor uuid:=auth.uid(); v_t club_invite_private.lookup_tickets%ROWTYPE;
  v_hash bytea; v_mail_digest bytea; v_kind text; v_target uuid; v_link uuid;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR p_operation_id IS NULL OR p_confirm_registered IS NOT TRUE
     OR NOT club_invite_private.manager_ok(v_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
@@ -796,6 +823,8 @@ BEGIN
  v_hash:=club_invite_private.secret_hash(p_ticket);
  IF v_hash IS NULL THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT * INTO v_t FROM club_invite_private.lookup_tickets t
  WHERE t.ticket_digest=v_hash AND t.manager_auth_id=v_actor
@@ -911,10 +940,14 @@ DECLARE v_t club_invite_private.lookup_tickets%ROWTYPE;
  v_now timestamptz; v_email text; v_digest bytea; v_ticket_hash bytea;
  v_actor_digest bytea; v_request bytea; v_kind text; v_quota text;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF p_actor IS NULL OR p_operation_id IS NULL
  OR NOT club_invite_private.manager_ok(p_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  v_now:=clock_timestamp();
  IF NOT club_invite_private.manager_ok(p_actor,p_club,p_member)
@@ -984,12 +1017,16 @@ DECLARE v_i club_invite_private.invitations%ROWTYPE; v_a club_invite_private.sen
  v_current_digest bytea; v_secret_digest bytea; v_quota text; v_manager uuid;
  v_generation integer; v_kind text; v_request_kind text; v_actor_kind text; v_class text;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF p_mode IS NULL OR p_mode NOT IN ('manager','recipient','bearer')
  OR p_kind IS NULL OR p_kind NOT IN ('group_invite','auth_confirmation')
  OR p_operation_id IS NULL OR p_invite IS NULL OR p_generation IS NULL OR p_generation<=0
  OR (p_mode='bearer' AND p_actor IS NOT NULL) OR (p_mode<>'bearer' AND p_actor IS NULL)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  v_now:=clock_timestamp();
  IF p_mode='bearer' THEN
@@ -1095,8 +1132,12 @@ DECLARE v_a club_invite_private.send_attempts%ROWTYPE; v_i club_invite_private.i
  v_club_name text; v_member_name text; v_inviter_name text;
  v_enabled boolean; v_expected_binding bytea;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF p_operation_id IS NULL THEN RETURN jsonb_build_object('status','not_claimable'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT * INTO v_a FROM club_invite_private.send_attempts
   WHERE operation_id=p_operation_id FOR UPDATE;
@@ -1203,9 +1244,13 @@ RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE v_actor uuid:=auth.uid(); v_i club_invite_private.invitations%ROWTYPE;
  v_now timestamptz; v_sending boolean;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR p_invite IS NULL OR p_generation IS NULL
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT * INTO v_i FROM club_invite_private.invitations WHERE id=p_invite FOR UPDATE;
  IF NOT FOUND OR NOT club_invite_private.manager_ok(v_actor,v_i.club_id,v_i.member_id)
@@ -1239,9 +1284,13 @@ DECLARE v_actor uuid:=auth.uid(); v_i club_invite_private.invitations%ROWTYPE;
  v_now timestamptz; v_mask text; v_count bigint; v_last timestamptz;
  v_delivery text; v_inflight boolean; v_expiry timestamptz;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR NOT club_invite_private.manager_ok(v_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  IF NOT club_invite_private.manager_ok(v_actor,p_club,p_member)
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
@@ -1293,8 +1342,12 @@ CREATE FUNCTION public.list_my_club_invites()
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE v_actor uuid:=auth.uid(); v_digest bytea; v_target uuid; v_result jsonb;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT canonical_id,current_email_digest INTO v_target,v_digest
  FROM club_invite_private.recipient_identity(v_actor);
@@ -1324,9 +1377,13 @@ DECLARE v_actor uuid:=auth.uid(); v_digest bytea; v_target uuid;
  v_i club_invite_private.invitations%ROWTYPE; v_p jsonb; v_name text; v_raw text;
  v_visibility text; v_club text;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR p_invite IS NULL OR p_generation IS NULL
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT canonical_id,current_email_digest INTO v_target,v_digest
  FROM club_invite_private.recipient_identity(v_actor);
@@ -1364,11 +1421,15 @@ DECLARE v_actor uuid:=auth.uid(); v_digest bytea; v_target uuid;
  v_i club_invite_private.invitations%ROWTYPE; v_secret_hash bytea; v_email text;
  v_current_email text; v_name text;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR p_invite IS NULL OR p_generation IS NULL
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  v_secret_hash:=club_invite_private.secret_hash(p_secret);
  IF v_secret_hash IS NULL THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT canonical_id,current_email_digest INTO v_target,v_digest
  FROM club_invite_private.recipient_identity(v_actor);
@@ -1400,6 +1461,8 @@ CREATE FUNCTION public.rebind_club_invite(
 DECLARE v_actor uuid:=auth.uid(); v_digest bytea; v_target uuid;
  v_i club_invite_private.invitations%ROWTYPE; v_hash bytea; v_request bytea; v_now timestamptz;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR p_operation_id IS NULL OR p_invite IS NULL
  OR p_generation IS NULL OR p_consent IS NOT TRUE
  OR p_account_review_token IS NULL OR p_account_review_token !~ '^[0-9a-f]{64}$'
@@ -1407,6 +1470,8 @@ BEGIN
  v_hash:=club_invite_private.secret_hash(p_secret);
  IF v_hash IS NULL THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT canonical_id,current_email_digest INTO v_target,v_digest
  FROM club_invite_private.recipient_identity(v_actor);
@@ -1492,7 +1557,11 @@ BEGIN
  WHERE result_link_id=NEW.link_request_id;
  -- The unchanged legacy direct link/join paths have no marker.
  IF NOT FOUND THEN RETURN NEW; END IF;
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RAISE SQLSTATE 'PT503' USING MESSAGE='Invitation unavailable'; END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RAISE SQLSTATE 'PT503' USING MESSAGE='Invitation unavailable'; END IF;
  SELECT * INTO v_r FROM public.player_profile_link_requests
  WHERE id=NEW.link_request_id FOR UPDATE;
  IF NOT FOUND OR v_t.account_kind<>'registered'
@@ -1541,6 +1610,8 @@ DECLARE v_actor uuid:=auth.uid(); v_target uuid; v_digest bytea;
  v_club public.clubs%ROWTYPE; v_preview jsonb; v_result jsonb; v_link uuid;
  v_merge uuid; v_request bytea; v_chosen text:=btrim(p_club_display_name);
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR p_invite IS NULL OR p_generation IS NULL
  OR p_operation_id IS NULL OR p_inheritance_consent IS NOT TRUE
  OR p_review_token IS NULL OR char_length(p_review_token) NOT BETWEEN 1 AND 256
@@ -1550,6 +1621,8 @@ BEGIN
  OR (p_expected_visibility='private' AND p_public_confirmation)
  THEN RETURN jsonb_build_object('status','invalid'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT * INTO v_i FROM club_invite_private.invitations WHERE id=p_invite FOR UPDATE;
  IF NOT FOUND OR v_i.generation IS DISTINCT FROM p_generation
@@ -1670,9 +1743,13 @@ CREATE FUNCTION public.reject_my_club_invite(
 DECLARE v_actor uuid:=auth.uid();v_i club_invite_private.invitations%ROWTYPE;
  v_digest bytea;v_request bytea;v_now timestamptz;
 BEGIN
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  IF v_actor IS NULL OR p_invite IS NULL OR p_generation IS NULL OR p_operation_id IS NULL
  THEN RETURN jsonb_build_object('status','not_found'); END IF;
  PERFORM profile_link_private.serialize_operations();
+ IF NOT coalesce((SELECT operations_enabled FROM club_invite_private.settings WHERE singleton),false)
+ THEN RETURN jsonb_build_object('status','unavailable'); END IF;
  PERFORM club_invite_private.settle_stale();
  SELECT * INTO v_i FROM club_invite_private.invitations WHERE id=p_invite FOR UPDATE;
  IF NOT FOUND OR v_i.generation IS DISTINCT FROM p_generation
@@ -1838,6 +1915,8 @@ DECLARE f text; r text; o oid; expected_role text;
  x record;
 BEGIN
  IF current_user<>'postgres' OR nsp IS NULL THEN RAISE EXCEPTION 'Invite owner mismatch'; END IF;
+ IF NOT EXISTS (SELECT 1 FROM club_invite_private.settings WHERE singleton AND NOT operations_enabled AND NOT send_enabled)
+ THEN RAISE EXCEPTION 'Invite default-off gate mismatch'; END IF;
  FOREACH f IN ARRAY auth_f||svc_f LOOP
   o:=to_regprocedure(f);
   IF o IS NULL THEN RAISE EXCEPTION 'Missing invite RPC: %',f; END IF;

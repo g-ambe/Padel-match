@@ -1,0 +1,203 @@
+"""S1: replay exactly the verified S0 archive into a new offline disposable DB.
+No live DB URL, no release writes, no arbitrary SQL, no commit path.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+import cloud_backup as b
+import stage_backup as s
+
+RELEASE = 464221153
+ASSET = 815512216
+SOURCE = "7d594000c933256003aa8577016fc2dc6b39638d"
+DIGEST = "574aa89dcd8af9c8a5aad716fe4e5f39cacb7ee44c41148c1cb853cc9291d9f0"
+TAG = "stage-db-backup-46564234565-1"
+SIZE = 411088
+TABLES = 73
+CANDIDATE = Path(__file__).resolve().parent.parent / "club-invitations" / "18_s1_isolated_rollback_CANDIDATE.sql"
+CANDIDATE_SHA256 = "f36895fb6ec1f6b6ae1ec957f49e00531a2f7096100f0fe51a7b30b604ae0e9f"
+MARKER = "S1_DDL_REHEARSAL_ROLLED_BACK_NOT_RELEASE_APPROVAL"
+FORBIDDEN = ("SUPABASE_DB_URL", "PADEL_BACKUP_DB_URL", s.DB_SECRET,
+             "DATABASE_URL", "SUPABASE_ACCESS_TOKEN", "PADEL_BACKUP_PASSPHRASE")
+STATUS = "復元確認：成功（件数・値・RLS・権限・定義照合）"
+
+
+def reject_credentials(action):
+    if any(k in os.environ for k in FORBIDDEN):
+        raise b.BackupError("s1_live_credentials_forbidden")
+    if action == "download" and s.KEY_SECRET in os.environ:
+        raise b.BackupError("s1_download_key_forbidden")
+    if action == "rehearse" and any(k in os.environ for k in ("GH_TOKEN", "GITHUB_TOKEN")):
+        raise b.BackupError("s1_rehearsal_token_forbidden")
+
+
+def verify_record(record):
+    expected = {"project_ref": s.STAGE, "server_major": 17,
+                "synthetic_only": False, "backup_tag": TAG,
+                "backup_source_sha": SOURCE, "sha256": DIGEST,
+                "bytes": SIZE, "table_count": TABLES}
+    if any(record.get(k) != v for k, v in expected.items()):
+        raise b.BackupError("s1_archive_record_mismatch")
+    return record
+
+
+def verify_release(release):
+    record = verify_record(s.release_record(release))
+    if release.get("id") != RELEASE or STATUS not in release["body"].splitlines():
+        raise b.BackupError("s1_verified_release_required")
+    if len(release.get("assets", [])) != 1:
+        raise b.BackupError("s1_unexpected_asset_count")
+    asset = release["assets"][0]
+    if (asset.get("id"), asset.get("name"), asset.get("state"), asset.get("size")) != (
+            ASSET, "backup.tar.gpg", "uploaded", SIZE):
+        raise b.BackupError("s1_asset_mismatch")
+    return record
+
+
+def candidate_bytes():
+    data = CANDIDATE.read_bytes()
+    if hashlib.sha256(data).hexdigest() != CANDIDATE_SHA256:
+        raise b.BackupError("s1_candidate_checksum_mismatch")
+    # The exact pinned bytes are authoritative; no caller-provided SQL.
+    lines = [x.strip().lower() for x in data.decode("utf-8").splitlines()]
+    if lines.count("begin;") != 1 or lines.count("rollback;") != 1 or "commit;" in lines:
+        raise b.BackupError("s1_candidate_transaction_invalid")
+    return data
+
+
+def download():
+    s.configure("download")
+    os.environ.update(BACKUP_RELEASE_ID=str(RELEASE), BACKUP_ASSET_ID=str(ASSET),
+                      BACKUP_SHA256=DIGEST)
+    before = verify_release(b.api("/releases/" + str(RELEASE)))
+    root = b.workdir()
+    try:
+        b.download()
+        after = verify_release(b.api("/releases/" + str(RELEASE)))
+        if before != after:
+            raise b.BackupError("s1_release_changed")
+        b.json_file(root / "record.json", before)
+        verify_record(s.check_archive(root))
+        if (root / "backup.tar.gpg").stat().st_size != SIZE:
+            raise b.BackupError("s1_archive_size_mismatch")
+    except Exception:
+        # Only a fresh directory created by this invocation may be removed.
+        # Runner cleanup handles incomplete downloads; never delete an existing path.
+        raise
+    return {"s1_archive_downloaded": True, "s0_release_unchanged": True}
+
+
+def assert_offline(target, project):
+    if target.container != "supabase_db_" + project or b.PROJECT != project:
+        raise b.BackupError("s1_unexpected_container")
+    networks = json.loads(b.run(b.DOCKER + ["inspect", target.container, "--format",
+        "{{json .NetworkSettings.Networks}}"], phase="s1_network_check", env=b.clean_env()))
+    if networks:
+        raise b.BackupError("s1_network_not_empty")
+    if target.query("SELECT to_json(current_setting('session_replication_role'))") != "origin":
+        raise b.BackupError("s1_replication_role_mismatch")
+
+
+def verify_rollback(target, files, manifest):
+    tables = manifest["tables"]
+    schemas = manifest["function_schemas"]
+    if b.row_fingerprints(target.query, tables) != json.loads((files / "rows.json").read_text()):
+        raise b.BackupError("s1_rollback_rows_mismatch")
+    if b.catalog(target.query, tables, schemas) != json.loads((files / "catalog.json").read_text()):
+        raise b.BackupError("s1_rollback_catalog_mismatch")
+    if target.query(b.ROLE_METADATA) != json.loads((files / "roles.json").read_text()):
+        raise b.BackupError("s1_rollback_roles_mismatch")
+    history = target.query(s.HISTORY)
+    if history != {"count": 74, "hash": s.BASELINE, "read_only": "on"}:
+        raise b.BackupError("s1_rollback_history_mismatch")
+    b.verify_foreign_keys(target, tables)
+
+
+def rehearse():
+    data = candidate_bytes()
+    s.configure("restore")
+    b.passphrase()
+    root = b.workdir()
+    s.validate_restore_root(root)
+    verify_record(s.check_archive(root))
+    if (root / "backup.tar.gpg").stat().st_size != SIZE:
+        raise b.BackupError("s1_archive_size_mismatch")
+    project = s.new_restore_project()
+    if any(s.project_objects(k, project) for k in ("container", "volume", "network")):
+        raise b.BackupError("s1_container_collision")
+    b.PROJECT = project
+    # Private per-run scratch for GPG/CLI. No plaintext artifact is published.
+    prior_temp = os.environ["RUNNER_TEMP"]
+    with tempfile.TemporaryDirectory(prefix="padel-s1-private-", dir=prior_temp) as scratch:
+        os.environ["RUNNER_TEMP"] = scratch
+        try:
+            try:
+                files, manifest = b.unpack(root)
+            finally:
+                os.environ.pop("PADEL_BACKUP_PASSPHRASE", None)
+            if len(manifest["tables"]) != TABLES:
+                raise b.BackupError("s1_manifest_table_count_mismatch")
+            target = s.start_stage_isolated_database(root)
+            assert_offline(target, project)
+            result = b.restore_files(target, files, manifest)
+            if not all(result.get(k) is True for k in ("restore_verified", "rows_and_values_match", "rls_acl_definitions_match")):
+                raise b.BackupError("s1_s0_restore_not_verified")
+            print("S1: verified S0 archive restored offline", flush=True)
+            inventory = target.query(b.INVENTORY)
+            postgres = b.LocalRestore(target.container, user="postgres")
+            assert_offline(postgres, project)
+            output = b.run(postgres.prefix + b.PSQL, phase="s1_candidate_failed",
+                env=b.clean_env(), data=b"SET padel.s1_isolated_rehearsal='s0-restored-offline';\n" + data,
+                timeout=900)
+            if MARKER not in output.decode("utf-8").splitlines():
+                raise b.BackupError("s1_rollback_marker_missing")
+            assert_offline(target, project)
+            if target.query(b.INVENTORY) != inventory:
+                raise b.BackupError("s1_rollback_inventory_mismatch")
+            verify_rollback(target, files, manifest)
+            print("S1: rollback rows, catalog, roles, history, foreign keys verified", flush=True)
+        finally:
+            os.environ.pop("PADEL_BACKUP_PASSPHRASE", None)
+            try:
+                s.cleanup(project)
+            finally:
+                try:
+                    s.remove_plaintext(root, {"backup.tar.gpg", "record.json"})
+                finally:
+                    os.environ["RUNNER_TEMP"] = prior_temp
+    return {"s1_ddl_rehearsal_rolled_back": True, "rows_and_values_match": True,
+            "rls_acl_definitions_match": True, "history_match": True,
+            "table_count": TABLES, "legacy_rpc_compatibility_verified": False,
+            "stage_apply_authorized": False}
+
+
+def main():
+    os.umask(0o077)
+    try:
+        if len(sys.argv) != 2 or sys.argv[1] not in ("download", "rehearse"):
+            raise b.BackupError("s1_unknown_action")
+        action = sys.argv[1]
+        reject_credentials(action)
+        print(json.dumps({"download": download, "rehearse": rehearse}[action](),
+                         ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        # Never emit raw SQL, traceback, database values, URLs or secret values.
+        import re
+        reason = str(exc)
+        code = reason if isinstance(exc, b.BackupError) and re.fullmatch(
+            r"s1_[a-z_]+(?:/[0-9A-Z]{5})?", reason) else "validation_or_operation_failed"
+        print("S1 stopped: " + code, file=sys.stderr)
+        return 1
+    finally:
+        os.environ.pop("PADEL_BACKUP_PASSPHRASE", None)
+        os.environ.pop(s.KEY_SECRET, None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

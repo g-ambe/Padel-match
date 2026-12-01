@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       stage_confirm:
-        description: 'Stage: padel-hub-staging-storage-probe (dummy only) or padel-hub-staging; empty on main is production'
+        description: 'Stage: padel-hub-staging-storage-probe (dummy), padel-hub-staging (backup), padel-hub-staging-s1-rehearsal (offline S0 replay); empty on main is production'
         required: false
         default: ''
         type: string
@@ -271,3 +271,61 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BACKUP_SOURCE_SHA: ${{ github.sha }}
         run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py storage-probe
+
+  s1_runner_checks:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.number == 273 &&
+       github.event.action != 'labeled' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'task-08-02/club-invitations') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/task-08-02/club-invitations' &&
+       inputs.stage_confirm == 'padel-hub-staging-s1-rehearsal')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: S1隔離ランナーの合成ガード試験（秘密情報なし）
+        run: python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_s1_isolated_rehearsal.py
+
+  s1_offline_rehearsal:
+    needs: s1_runner_checks
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      inputs.stage_confirm == 'padel-hub-staging-s1-rehearsal'
+    environment: stage-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    # Draft Releases require write access to read unpublished assets.
+    # Token is scoped to the encrypted download step; the runner only GETs.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 固定S0暗号化アーカイブを再取得（Release更新なし）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-s1-rehearsal
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_isolated_rehearsal.py download
+      - name: 固定CLIを準備
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py install-cli
+      - name: S0を隔離復元してS1候補をROLLBACK検証
+        env:
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-s1-rehearsal
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_isolated_rehearsal.py rehearse
+      - name: 専用作業領域の削除
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/padel-s1-rehearsal"

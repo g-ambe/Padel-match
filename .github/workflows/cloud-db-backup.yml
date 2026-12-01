@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       stage_confirm:
-        description: 'Stage only: type padel-hub-staging; leave empty for existing main backup'
+        description: 'Stage: padel-hub-staging-storage-probe (dummy only) or padel-hub-staging; empty on main is production'
         required: false
         default: ''
         type: string
@@ -130,7 +130,7 @@ jobs:
         run: python3 -B supabase/maintenance/event-fixed-pairs/cloud_backup.py mark
 
   stage_backup:
-    needs: stage_isolated_checks
+    needs: [stage_isolated_checks, stage_storage_probe]
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/task-08-02/club-invitations' &&
@@ -196,6 +196,7 @@ jobs:
           BACKUP_RELEASE_ID: ${{ needs.stage_backup.outputs.release_id }}
           BACKUP_ASSET_ID: ${{ needs.stage_backup.outputs.asset_id }}
           BACKUP_SHA256: ${{ needs.stage_backup.outputs.sha256 }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
           PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-restore
         run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py download
       - name: 固定CLIの準備
@@ -211,6 +212,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BACKUP_RELEASE_ID: ${{ needs.stage_backup.outputs.release_id }}
+          BACKUP_ASSET_ID: ${{ needs.stage_backup.outputs.asset_id }}
+          BACKUP_SHA256: ${{ needs.stage_backup.outputs.sha256 }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
           PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-restore
         run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py mark
 
@@ -246,3 +250,24 @@ jobs:
         env:
           SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
         run: python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_stage_backup_snapshot.py
+ 
+  stage_storage_probe:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      (inputs.stage_confirm == 'padel-hub-staging-storage-probe' ||
+       inputs.stage_confirm == 'padel-hub-staging')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 非公開Draft保管経路の実API試験（架空ファイルのみ）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py storage-probe

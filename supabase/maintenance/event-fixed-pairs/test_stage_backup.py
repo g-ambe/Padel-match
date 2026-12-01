@@ -62,9 +62,10 @@ class StageGuardTests(unittest.TestCase):
             record={"project_ref":s.STAGE,"server_major":17,"sha256":hashlib.sha256(b"synthetic").hexdigest()}
             (root/"record.json").write_text(json.dumps(record))
             self.assertEqual(s.check_archive(root),record)
-            release={"draft":True,"tag_name":s.TAG+"1-1","body":"test\n\n"+json.dumps(record)}
-            self.assertEqual(s.release_record(release),record)
-            for bad in ({**release,"draft":False},{**release,"tag_name":"db-backup-1-1"},{**release,"body":"test\n\n"+json.dumps({**record,"project_ref":s.PROD})}):
+            stored=dict(record,backup_source_sha="a"*40,synthetic_only=False)
+            release={"draft":True,"target_commitish":"main","tag_name":s.TAG+"1-1","body":"test\n\n"+json.dumps(stored)}
+            self.assertEqual(s.release_record(release),stored)
+            for bad in ({**release,"draft":False},{**release,"target_commitish":"a"*40},{**release,"tag_name":"db-backup-1-1"},{**release,"body":"test\n\n"+json.dumps({**stored,"project_ref":s.PROD})},{**release,"body":"test\n\n"+json.dumps({**stored,"synthetic_only":True})}):
                 with self.assertRaises(b.BackupError):
                     s.release_record(bad)
             (root/"record.json").write_text(json.dumps({**record,"project_ref":s.PROD}))
@@ -74,6 +75,40 @@ class StageGuardTests(unittest.TestCase):
             (root/"backup.tar.gpg").write_bytes(b"tampered")
             with self.assertRaises(b.BackupError):
                 s.check_archive(root)
+
+    def test_storage_target_is_main_and_source_sha_is_separate(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{"GITHUB_RUN_ID":"12","GITHUB_RUN_ATTEMPT":"1","BACKUP_SOURCE_SHA":"a"*40}):
+            root=Path(tmp)
+            payload=b"dummy"
+            (root/"backup.tar.gpg").write_bytes(payload)
+            (root/"record.json").write_text(json.dumps({"project_ref":s.STAGE,"server_major":17,"sha256":hashlib.sha256(payload).hexdigest()}))
+            def create(path,method,body):
+                self.assertEqual(path,"/releases")
+                self.assertEqual(method,"POST")
+                self.assertEqual(body["target_commitish"],"main")
+                self.assertTrue(body["draft"])
+                self.assertEqual(s.release_record(body,synthetic=True)["backup_source_sha"],"a"*40)
+                with self.assertRaises(b.BackupError):
+                    s.release_record(body)
+                return dict(body,id=3)
+            with patch.object(b,"api",side_effect=create),patch.object(b,"github",return_value=b'{"id":4,"name":"backup.tar.gpg","state":"uploaded"}'):
+                self.assertEqual(s.publish_archive(root,synthetic=True)["asset_id"],4)
+
+    def test_storage_refuses_other_run_source_and_asset(self):
+        record={"project_ref":s.STAGE,"server_major":17,"sha256":"b"*64,"backup_source_sha":"a"*40,"synthetic_only":False}
+        release={"id":3,"draft":True,"target_commitish":"main","tag_name":s.TAG+"12-1","body":"test\n\n"+json.dumps(record),"assets":[{"id":4,"name":"backup.tar.gpg","state":"uploaded"}]}
+        env={"GITHUB_RUN_ID":"12","BACKUP_SOURCE_SHA":"a"*40,"BACKUP_RELEASE_ID":"3","BACKUP_ASSET_ID":"4","BACKUP_SHA256":"b"*64}
+        with patch.dict(os.environ,env),patch.object(b,"api",return_value=release):
+            self.assertEqual(s.checked_release()[1],record)
+            for key,value in (("BACKUP_SOURCE_SHA","c"*40),("BACKUP_ASSET_ID","5"),("GITHUB_RUN_ID","13"),("BACKUP_SHA256","d"*64)):
+                with self.subTest(key=key),patch.dict(os.environ,{key:value}),self.assertRaises(b.BackupError):
+                    s.checked_release()
+
+    def test_probe_refuses_db_credentials(self):
+        with patch.dict(os.environ,{"SUPABASE_DB_URL":"not-a-real-secret"}),patch.object(s,"publish_archive") as publish:
+            with self.assertRaises(b.BackupError):
+                s.storage_probe()
+            publish.assert_not_called()
 
     def test_restore_directory_must_be_private_and_empty_of_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:

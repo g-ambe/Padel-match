@@ -5,7 +5,7 @@
 ## 実行前の手動準備（別途承認）
 GitHub Environment stage-backup を作成し、対象branch task-08-02/club-invitations だけのdeployment branch制限を設定。Environment secrets PADEL_STAGE_BACKUP_DB_URL と PADEL_STAGE_BACKUP_PASSPHRASE（32文字以上のランダム値・別保管）を安全な画面で登録。Productionの秘密値は流用しない。Environmentの利用/branch制限が利用できない場合はGitHub実行せずローカル方式にする。Repo/Actions費用とDraft Releaseの非公開保管を確認。実行前にHEAD・変更差分・環境・CA・復旧範囲・費用の承認を得る。
 
-既存Actions「クラウドDBバックアップ・隔離復元」から対象branchを選び、stage_confirm に padel-hub-staging を指定。main/空欄は従来の本番用動作なので絶対に選ばない。UIがbranchの入力を表示しない場合は gh workflow run cloud-db-backup.yml --ref task-08-02/club-invitations -f stage_confirm=padel-hub-staging の可否を確認し、失敗なら起動せず停止。mainへマージして起動可能にする必要はない。Stage専用の秘密情報なし合成試験 job と Stage backup/restore job だけが走ることを確認。合成試験が失敗した場合は Stage backup job は実行されない。実行中に不明なエラーが出たら再実行せず調査。
+既存Actions「クラウドDBバックアップ・隔離復元」から対象branchを選び、stage_confirm に padel-hub-staging を指定。main/空欄は従来の本番用動作なので絶対に選ばない。UIがbranchの入力を表示しない場合は gh workflow run cloud-db-backup.yml --ref task-08-02/club-invitations -f stage_confirm=padel-hub-staging の可否を確認し、失敗なら起動せず停止。mainへマージして起動可能にする必要はない。Stage専用の秘密情報なし合成試験・保管試験 job と Stage backup/restore job だけが走ることを確認。合成試験または実API保管試験が失敗した場合は Stage backup job は実行されない。実行中に不明なエラーが出たら再実行せず調査。
 
 ## 検証と保全
 backup jobで暗号化アーカイブのみ stage-db-backup-* のDraft Releaseへ保管。別jobでrelease/tag/ref/外部SHA/内部SHAを照合し、既存エンジンのnetworkなしPG17へ復元、行/値/権限/定義/role/FKを照合する。restoreは毎回ランダムな専用コンテナ名を使用し、終了時に同名projectのコンテナ/volume/networkのみ清掃、平文を消去。GitHubへ平文や秘密情報を送らない。認証行は暗号化対象の一部でありIssue/ログに公開しない。Vault、外部R2/Storage実体、平台設定など既存エンジン除外項目は保全対象外。DB復元確認はクラウド環境の完全復旧保証ではない。
@@ -20,3 +20,8 @@ PR #273の更新時は `stage_isolated_checks` のみ起動する。既存probe�
 
 ## CLI v3.0.0識別子制約
 初回CIの `isolated_network_inventory_failed` に対応。固定CLI v3.0.0の `apps/cli/src/shared/config/project-id.ts` は `MAX_PROJECT_ID_LENGTH = 40`、`docker-ids.ts` はsanitize後のproject IDをコンテナ名に使用する。Stageの従来59文字のIDを `padel_stage_` + 24 hex（合計36文字）へ変更し、ローカル起動時に `SUPABASE_PROJECT_ID` とconfigのIDを一致させる。実験的stack modeは拒否。既存本番エンジンは不変。ネットワーク遮断確認は維持する。初回CIでは本番既存11+11、Stage guard7件、合成PG roundtripはPASS、実CLI起動後のinspectのみFAIL。修正後CIの成功が必要。
+
+## 独立レビュー指摘：Draft Releaseの保管権限
+GitHub公式のRelease API仕様では、default branchとWorkflow差分があるcommitをtarget_commitishに指定するにはWorkflows writeが必要。標準GITHUB_TOKENには付与できない。Stage専用Releaseのtarget_commitishをmainに固定し、実行したPR commit SHAをbackup_source_shaとして別途記録・download/mark時に照合する。mainへのマージ、新規PAT、権限拡大は不要。本番ジョブは変更しない。
+
+実データ取得前に、対象branchで `stage_confirm=padel-hub-staging-storage-probe` を明示して手動起動する。GUIに入力欄がなければ `gh workflow run cloud-db-backup.yml --ref task-08-02/club-invitations -f stage_confirm=padel-hub-staging-storage-probe` を使用。失敗したら停止し、main/空入力で代替しない。Stage用Secrets・Environmentなし、同じcontents:writeの標準GITHUB_TOKENのみ。架空の非機密ファイルを `stage-storage-probe-*` のDraftに作成・upload・再取得・SHA/値/実行SHA/タグ照合・更新・対象Draftだけ削除。失敗時に残ったダミーDraftは公開せず個別確認する。実バックアップや復元成功の証跡にしない。実Stage実行でも同じ保管試験を先行必須化。保管試験はPR自動CIでは起動しない。公開repoのDraftはpush権限者のみ閲覧可だが誤公開リスクがあるため強い別保管鍵を維持。実API保管試験成功まで実DB接続NO-GO。

@@ -29,6 +29,8 @@ S2_CANDIDATE = CANDIDATE.parent / "s2-profile" / "01_profile_media_CANDIDATE.sql
 S2_SHA256 = "251a292caed673acc8ffa00ea6e3463a554b02cbd88bde3a9ed61f4747338d69"
 S3_CANDIDATE = CANDIDATE.parent / "s3-groups" / "01_public_choice_CANDIDATE.sql"
 S3_SHA256 = "f5ba6c180e6a7f53019b02efcc6786786c564e5b9dcaa5a5bf3508488346572a"
+S3_STAGE_BRIDGE = CANDIDATE.parent / "s3-groups" / "00_stage_named_bridge_CANDIDATE.sql"
+S3_STAGE_BRIDGE_SHA256 = "86eddb61a44a88f2d07fbfe18bbd711940ecdfdff6edb266338a9d1f3f735f96"
 FUNCTIONAL_PROBE = CANDIDATE.parent / "s1-compat" / "02_real_function_probe.sql"
 FUNCTIONAL_SHA256 = "f8fe087710c04e407f3dfbd7671cf1254868039bbfa8bfe5af4ec9760f57a589"
 MARKER = "S1_DDL_REHEARSAL_ROLLED_BACK_NOT_RELEASE_APPROVAL"
@@ -147,10 +149,13 @@ def combined_candidate_bytes():
     s3 = S3_CANDIDATE.read_bytes()
     if hashlib.sha256(s3).hexdigest() != S3_SHA256:
         raise b.BackupError("s1_s3_checksum_mismatch")
+    bridge = S3_STAGE_BRIDGE.read_bytes()
+    if hashlib.sha256(bridge).hexdigest() != S3_STAGE_BRIDGE_SHA256:
+        raise b.BackupError("s1_s3_bridge_checksum_mismatch")
     boundary = b"\nROLLBACK;\n\\echo "
     if data.count(boundary) != 1:
         raise b.BackupError("s1_candidate_transaction_invalid")
-    return data.replace(boundary, b"\n" + legacy + b"\n" + probe + b"\n" + s2 + b"\n" + s3 + boundary, 1)
+    return data.replace(boundary, b"\n" + legacy + b"\n" + probe + b"\n" + s2 + b"\n" + bridge + b"\n" + s3 + boundary, 1)
 
 
 def download():

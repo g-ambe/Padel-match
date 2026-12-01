@@ -10,6 +10,7 @@ END $s2_guard$;
 CREATE TEMP TABLE s2_original_policies ON COMMIT DROP AS SELECT polrelid,polname,to_jsonb(p) AS value FROM pg_policy p WHERE polrelid IN ('public.player_profiles'::regclass,'public.clubs'::regclass,'public.club_members'::regclass,'public.padel_facilities'::regclass);
 CREATE TEMP TABLE s2_original_triggers ON COMMIT DROP AS SELECT tgrelid,tgname,pg_get_triggerdef(oid) AS value,tgenabled FROM pg_trigger WHERE NOT tgisinternal AND tgrelid IN ('public.player_profiles'::regclass,'public.clubs'::regclass,'public.club_members'::regclass,'public.padel_facilities'::regclass);
 CREATE TEMP TABLE s2_original_acl ON COMMIT DROP AS SELECT oid,relacl FROM pg_class WHERE oid IN ('public.player_profiles'::regclass,'public.clubs'::regclass,'public.club_members'::regclass,'public.padel_facilities'::regclass);
+CREATE TEMP TABLE s2_original_column_acl ON COMMIT DROP AS SELECT a.attrelid,a.attnum,a.attname,a.attacl FROM pg_attribute a JOIN pg_temp.s2_original_acl t ON t.oid=a.attrelid WHERE a.attnum>0 AND NOT a.attisdropped;
 -- immutable source 0048_private_profile_media.sql SHA256 32e1839393d7ed50f2950ba2a0f7045224f7c3b3b4f5780b0fec096739fad093
 -- 本人専用プロフィール拡張。既存player_profilesの公開列・権限・集計は変更しない。
 CREATE SCHEMA profile_media_private;
@@ -443,6 +444,7 @@ BEGIN
 END; $function$;
 
 DO $s2_post$ BEGIN
+ IF EXISTS (SELECT 1 FROM pg_temp.s2_original_column_acl o LEFT JOIN pg_attribute a ON a.attrelid=o.attrelid AND a.attnum=o.attnum AND NOT a.attisdropped WHERE a.attname IS DISTINCT FROM o.attname OR a.attacl IS DISTINCT FROM o.attacl) THEN RAISE EXCEPTION 'S2 existing column ACL changed'; END IF;
  IF EXISTS (SELECT 1 FROM pg_temp.s2_original_policies o LEFT JOIN pg_policy p ON p.polrelid=o.polrelid AND p.polname=o.polname WHERE p.oid IS NULL OR to_jsonb(p) IS DISTINCT FROM o.value) THEN RAISE EXCEPTION 'S2 existing policy changed'; END IF;
  IF EXISTS (SELECT 1 FROM pg_temp.s2_original_triggers o LEFT JOIN pg_trigger t ON t.tgrelid=o.tgrelid AND t.tgname=o.tgname WHERE t.oid IS NULL OR pg_get_triggerdef(t.oid) IS DISTINCT FROM o.value OR t.tgenabled IS DISTINCT FROM o.tgenabled) THEN RAISE EXCEPTION 'S2 existing trigger changed'; END IF;
  IF EXISTS (SELECT 1 FROM pg_temp.s2_original_acl o JOIN pg_class c ON c.oid=o.oid WHERE c.relacl IS DISTINCT FROM o.relacl) THEN RAISE EXCEPTION 'S2 existing table ACL changed'; END IF;

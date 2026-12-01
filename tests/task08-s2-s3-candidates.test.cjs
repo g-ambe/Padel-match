@@ -31,3 +31,26 @@ test('S3 candidate applies to synthetic baseline without relaxing member RLS',as
   await d.exec('ROLLBACK;');
  }finally{await d.close()}
 });
+test('S2 candidate refuses a change to an existing column grant and rolls it back',async()=>{
+ const f=await fixedPairDatabase(true),d=f.db;
+ try{
+  for(const n of ['0044_friendly_team_attendance.sql','0045_friendly_team_random_rounds.sql','0046_user_preferences_tutorial_status.sql','0047_event_result_video.sql'])await d.exec(read('supabase/migrations/'+n));
+  await d.exec('GRANT SELECT (display_name) ON public.player_profiles TO authenticated');
+  const before=(await d.query("select attacl::text acl from pg_attribute where attrelid='public.player_profiles'::regclass and attname='display_name'")).rows[0].acl;
+  await d.exec("BEGIN; SET LOCAL padel.s1_isolated_rehearsal='s0-restored-offline';");
+  const candidate=read('supabase/maintenance/club-invitations/s2-profile/01_profile_media_CANDIDATE.sql').replace('DO $s2_post$ BEGIN', 'REVOKE SELECT (display_name) ON public.player_profiles FROM authenticated;\nDO $s2_post$ BEGIN');
+  await assert.rejects(()=>d.exec(candidate),/S2 existing column ACL changed/);await d.exec('ROLLBACK;');
+  assert.equal((await d.query("select attacl::text acl from pg_attribute where attrelid='public.player_profiles'::regclass and attname='display_name'")).rows[0].acl,before);
+ }finally{await d.close()}
+});
+test('S3 candidate refuses a change to an existing column grant and rolls it back',async()=>{
+ const f=await memberPublicDatabase(false),d=f.db;
+ try{
+  await d.exec('GRANT SELECT (display_name) ON public.player_profiles TO authenticated');
+  const before=(await d.query("select attacl::text acl from pg_attribute where attrelid='public.player_profiles'::regclass and attname='display_name'")).rows[0].acl;
+  await d.exec("BEGIN; SET LOCAL padel.s1_isolated_rehearsal='s0-restored-offline';");
+  const candidate=read('supabase/maintenance/club-invitations/s3-groups/01_public_choice_CANDIDATE.sql').replace('DO $s3_post$ BEGIN', 'REVOKE SELECT (display_name) ON public.player_profiles FROM authenticated;\nDO $s3_post$ BEGIN');
+  await assert.rejects(()=>d.exec(candidate),/S3 existing column ACL changed/);await d.exec('ROLLBACK;');
+  assert.equal((await d.query("select attacl::text acl from pg_attribute where attrelid='public.player_profiles'::regclass and attname='display_name'")).rows[0].acl,before);
+ }finally{await d.close()}
+});

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       stage_confirm:
-        description: 'Stage: padel-hub-staging-storage-probe (dummy), padel-hub-staging (backup), padel-hub-staging-s1-read-probe (synthetic only); empty on main is production'
+        description: 'Stage: padel-hub-staging-storage-probe (dummy), padel-hub-staging (backup), padel-hub-staging-s1-read-probe (synthetic), padel-hub-staging-s1-rehearsal (offline); empty on main is production'
         required: false
         default: ''
         type: string
@@ -281,7 +281,8 @@ jobs:
        github.event.pull_request.head.ref == 'task-08-02/club-invitations') ||
       (github.event_name == 'workflow_dispatch' &&
        github.ref == 'refs/heads/task-08-02/club-invitations' &&
-       inputs.stage_confirm == 'padel-hub-staging-s1-read-probe')
+       (inputs.stage_confirm == 'padel-hub-staging-s1-read-probe' ||
+        inputs.stage_confirm == 'padel-hub-staging-s1-rehearsal'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -296,7 +297,41 @@ jobs:
           python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_s1_isolated_rehearsal.py
           python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_s1_draft_read_probe.py
 
-  # Real S1 replay deliberately absent until synthetic read-permission test and independent review.
+  # User accepts the residual contents:write risk for this offline rehearsal.
+  # The permission applies to the whole job, not just the download step.
+  s1_offline_rehearsal:
+    needs: s1_runner_checks
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      inputs.stage_confirm == 'padel-hub-staging-s1-rehearsal'
+    environment: stage-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 固定S0暗号化アーカイブを再取得（Release更新なし）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-s1-rehearsal
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_isolated_rehearsal.py download
+      - name: 固定CLIを準備
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py install-cli
+      - name: S0を隔離復元してS1候補をROLLBACK検証
+        env:
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-s1-rehearsal
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_isolated_rehearsal.py rehearse
+      - name: 専用作業領域の削除
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/padel-s1-rehearsal"
+
   s1_dummy_create:
     needs: s1_runner_checks
     if: >-

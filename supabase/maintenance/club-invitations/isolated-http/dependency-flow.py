@@ -16,8 +16,16 @@ status,requested=http(R,'/rpc/consume_club_invite_lookup',args,tokens[manager]);
 link=requested['link_id'];status,review=http(R,'/rpc/get_player_profile_link_request',{'p_request_id':link},tokens[recipient]);assert status==200 and review.get('review_token')
 db("INSERT INTO public.profile_media_objects(object_key,profile_id,request_id,state) VALUES('%s','%s','70000000-0000-4000-8000-000000000002','garbage')"%(source_key,src))
 args={'p_request_id':link,'p_review_token':review['review_token'],'p_club_display_name':'架空本人','p_expected_club_display_name':None,'p_public_confirmation':True}
-status,_=http(R,'/rpc/review_player_profile_link_named',args,tokens[outsider]);assert status>=400
-status,_=http(R,'/rpc/review_player_profile_link_named',args,tokens[recipient]);assert status>=400
+status,_=http(R,'/rpc/review_player_profile_link_named',args,tokens[outsider]);assert status==403
+# Refresh the synthetic preview after the source reference changed.
+status,review=http(R,'/rpc/get_player_profile_link_request',{'p_request_id':link},tokens[recipient]);assert status==200 and review.get('review_token')
+args['p_review_token']=review['review_token']
+status,_=http(R,'/rpc/review_player_profile_link_named',args,tokens[recipient]);assert status==403
+# BusyBox wget drops error bodies; independently assert the exact SQLSTATE and
+# guard message with the same synthetic actor and token over the local socket.
+assert isinstance(review['review_token'],str) and re.fullmatch(r'[a-f0-9-]{36}',link)
+encoded_review=base64.b64encode(review['review_token'].encode()).decode()
+db("SELECT set_config('request.jwt.claim.sub','%s',false); SET ROLE authenticated; DO $check$ DECLARE denied boolean:=false; BEGIN BEGIN PERFORM public.review_player_profile_link_named('%s',convert_from(decode('%s','base64'),'UTF8'),'架空本人',NULL,true); EXCEPTION WHEN SQLSTATE '42501' THEN denied:=position('H52 source private/media references require separate review' IN SQLERRM)>0; END; IF NOT denied THEN RAISE EXCEPTION 'expected H52 denial'; END IF; END $check$; RESET ROLE;"%(ids[recipient],link,encoded_review))
 assert db("SELECT status FROM public.player_profile_link_requests WHERE id='%s'"%link)=='pending'
 assert db("SELECT count(*) FROM public.player_profile_merges WHERE link_request_id='%s'"%link)=='0'
 assert db("SELECT count(*) FROM public.profile_media_objects WHERE object_key IN ('%s','%s')"%(key,source_key))=='2'

@@ -38,13 +38,15 @@ BEGIN
 END $body$;
 CREATE FUNCTION security_private.delete_match(p_event uuid,p_match uuid,p_request uuid)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $body$
-DECLARE mode text;
+DECLARE mode text; match_event uuid;
 BEGIN
  IF NOT coalesce(security_private.can_operate_event(p_event,false),false) THEN RAISE EXCEPTION '開催の操作権限がありません' USING ERRCODE='42501'; END IF;
  SELECT event_mode INTO mode FROM public.events WHERE id=p_event FOR UPDATE;
  IF NOT FOUND THEN RAISE EXCEPTION '開催が見つかりません' USING ERRCODE='42501'; END IF;
  IF NOT coalesce(security_private.can_operate_event(p_event,false),false) THEN RAISE EXCEPTION '開催の操作権限がありません' USING ERRCODE='42501'; END IF;
  IF coalesce(mode,'auto') <> 'manual' THEN RAISE EXCEPTION '画面を再読み込みし、削除内容を確認してください' USING ERRCODE='42501'; END IF;
+ SELECT event_id INTO match_event FROM public.matches WHERE id=p_match FOR UPDATE;
+ IF FOUND AND match_event IS DISTINCT FROM p_event THEN RAISE EXCEPTION '対象の試合を確認してください' USING ERRCODE='42501'; END IF;
  RETURN security_private.delete_match_s1_legacy(p_event,p_match,p_request);
 END $body$;
 REVOKE ALL ON FUNCTION security_private.create_round(uuid,integer,jsonb,uuid),security_private.delete_match(uuid,uuid,uuid) FROM PUBLIC,anon,authenticated,service_role;

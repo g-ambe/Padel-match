@@ -26,6 +26,7 @@ try:
  GRANT USAGE ON SCHEMA security_private TO authenticated;
  CREATE TABLE public.events(id uuid primary key,event_mode text);
  INSERT INTO public.events VALUES ('00000000-0000-4000-8000-000000000001','manual'),('00000000-0000-4000-8000-000000000002','auto');
+ CREATE TABLE public.matches(id uuid primary key,event_id uuid); INSERT INTO public.matches VALUES ('00000000-0000-4000-8000-000000000004','00000000-0000-4000-8000-000000000002');
  CREATE TABLE public.synthetic_log(kind text);
  CREATE FUNCTION security_private.can_operate_event(uuid,boolean) RETURNS boolean LANGUAGE sql AS $$SELECT current_setting('test.allowed',true)='yes'$$;
  CREATE FUNCTION security_private.create_round(uuid,integer,jsonb,uuid) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER AS $$BEGIN INSERT INTO public.synthetic_log VALUES ('create'); RETURN '{"created":true}'::jsonb; END$$;
@@ -50,6 +51,7 @@ try:
  DO $$BEGIN
   BEGIN PERFORM public.create_friendly_round('00000000-0000-4000-8000-000000000002',1,'[]','00000000-0000-4000-8000-000000000003'); RAISE EXCEPTION 'auto accepted'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
   BEGIN PERFORM security_private.delete_match('00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000004','00000000-0000-4000-8000-000000000003'); RAISE EXCEPTION 'delete accepted'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  BEGIN PERFORM security_private.delete_match('00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000004','00000000-0000-4000-8000-000000000003'); RAISE EXCEPTION 'cross-event delete'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
   BEGIN PERFORM security_private.create_round_s1_legacy('00000000-0000-4000-8000-000000000002',1,'[]','00000000-0000-4000-8000-000000000003'); RAISE EXCEPTION 'legacy bypass'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
  END$$;
  SET test.allowed='no'; DO $$BEGIN BEGIN PERFORM security_private.create_round('00000000-0000-4000-8000-000000000001',1,'[]','00000000-0000-4000-8000-000000000003'); RAISE EXCEPTION 'unauthorized'; EXCEPTION WHEN insufficient_privilege THEN NULL; END; END$$;

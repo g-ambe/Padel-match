@@ -114,17 +114,38 @@ def source_sha():
     return sha
 
 
+def release_title(run_id, synthetic):
+    return ("Stage 保管試験・架空ファイルのみ" if synthetic else "Stage DBバックアップ（非公開）")+" "+run_id
+
+
+def storage_call(phase, call, *args, **kwargs):
+    # Fixed stage names only: never log API bodies, signed URLs or credentials.
+    print("Stage storage: "+phase+" started",flush=True)
+    result=call(*args,**kwargs)
+    print("Stage storage: "+phase+" completed",flush=True)
+    return result
+
+
 def release_record(release, *, synthetic=False):
     prefix = PROBE_TAG if synthetic else TAG
-    if (not release.get("draft") or release.get("target_commitish") != RELEASE_TARGET
-            or not re.fullmatch(prefix+r"[0-9]+-[0-9]+", release.get("tag_name", ""))):
+    if release.get("draft") is not True or release.get("target_commitish") != RELEASE_TARGET:
         raise b.BackupError("stage_draft_release_required")
     record = json.loads(release["body"].rsplit("\n\n", 1)[1])
+    match = re.fullmatch(prefix+r"([0-9]+)-([0-9]+)", record.get("backup_tag", ""))
     if (record.get("project_ref") != STAGE or record.get("server_major") != 17
-            or record.get("synthetic_only") is not synthetic
+            or record.get("synthetic_only") is not synthetic or not match
             or not re.fullmatch(r"[0-9a-f]{40}", record.get("backup_source_sha", ""))
             or not re.fullmatch(r"[0-9a-f]{64}", record.get("sha256", ""))):
         raise b.BackupError("stage_release_identity_mismatch")
+    # GitHub may represent an unpublished draft by an internal untagged ID,
+    # including after PATCH. Never publish/create a Git tag to work around it.
+    # Bind the requested tag to the record and expected title; every subsequent
+    # operation additionally checks the immutable release ID and exact asset.
+    actual_tag=release.get("tag_name","")
+    if actual_tag!=record["backup_tag"] and not re.fullmatch(r"untagged-[0-9a-f]{20}",actual_tag):
+        raise b.BackupError("stage_release_tag_mismatch")
+    if release.get("name")!=release_title(match.group(1),synthetic):
+        raise b.BackupError("stage_release_title_mismatch")
     return record
 
 
@@ -134,18 +155,18 @@ def publish_archive(root, *, synthetic=False):
     sha = source_sha()
     if not run_id.isdigit() or not attempt.isdigit():
         raise b.BackupError("stage_run_identity_invalid")
-    record = dict(record, backup_source_sha=sha, synthetic_only=synthetic)
     tag = (PROBE_TAG if synthetic else TAG)+run_id+"-"+attempt
-    title = ("Stage 保管試験・架空ファイルのみ" if synthetic else "Stage DBバックアップ（非公開）")+" "+run_id
+    record = dict(record, backup_source_sha=sha, synthetic_only=synthetic, backup_tag=tag)
+    title = release_title(run_id,synthetic)
     body = ("合成保管試験のみ。実DBバックアップではありません。" if synthetic else "Stage専用・暗号化DBバックアップ。公開禁止。")
     body += "\n\n"+("保管試験：未完了" if synthetic else "復元確認：未完了")+"\n\n"+json.dumps(record, sort_keys=True)
     # The release's Git anchor is main, not the workflow-changing PR commit.
     # Keep the exact executing SHA independently in the release record.
-    release = b.api("/releases", "POST", {"tag_name":tag,"target_commitish":RELEASE_TARGET,"name":title,"body":body,"draft":True,"prerelease":False})
-    if release_record(release,synthetic=synthetic)!=record or release["tag_name"]!=tag:
+    release = storage_call("create_draft",b.api,"/releases", "POST", {"tag_name":tag,"target_commitish":RELEASE_TARGET,"name":title,"body":body,"draft":True,"prerelease":False})
+    if release_record(release,synthetic=synthetic)!=record:
         raise b.BackupError("stage_release_create_mismatch")
     rid = int(release["id"])
-    asset = json.loads(b.github(["api","--method","POST","https://uploads.github.com/repos/"+b.REPOSITORY+"/releases/"+str(rid)+"/assets?name=backup.tar.gpg","--header","Content-Type: application/octet-stream","--input",str(root/"backup.tar.gpg")]))
+    asset = json.loads(storage_call("upload_asset",b.github,["api","--method","POST","https://uploads.github.com/repos/"+b.REPOSITORY+"/releases/"+str(rid)+"/assets?name=backup.tar.gpg","--header","Content-Type: application/octet-stream","--input",str(root/"backup.tar.gpg")]))
     if asset.get("name")!="backup.tar.gpg" or asset.get("state")!="uploaded":
         raise b.BackupError("stage_asset_upload_incomplete")
     return {"release_id":rid,"asset_id":int(asset["id"]),"sha256":record["sha256"]}
@@ -161,12 +182,12 @@ def publish():
 
 def checked_release(*, synthetic=False):
     rid = int(os.environ["BACKUP_RELEASE_ID"])
-    release = b.api("/releases/"+str(rid))
+    release = storage_call("get_draft",b.api,"/releases/"+str(rid))
     record = release_record(release,synthetic=synthetic)
     prefix = PROBE_TAG if synthetic else TAG
     if (int(release["id"])!=rid or record["backup_source_sha"]!=source_sha()
             or record["sha256"]!=os.environ["BACKUP_SHA256"]
-            or not release["tag_name"].startswith(prefix+os.environ["GITHUB_RUN_ID"]+"-")):
+            or not record["backup_tag"].startswith(prefix+os.environ["GITHUB_RUN_ID"]+"-")):
         raise b.BackupError("stage_release_run_identity_mismatch")
     asset_id = int(os.environ["BACKUP_ASSET_ID"])
     if not any(a["id"]==asset_id and a["name"]=="backup.tar.gpg" and a["state"]=="uploaded"
@@ -177,7 +198,7 @@ def checked_release(*, synthetic=False):
 
 def download(*, synthetic=False):
     _,record = checked_release(synthetic=synthetic)
-    result = b.download()
+    result = storage_call("download_asset",b.download)
     b.json_file(b.workdir()/"record.json",record)
     check_archive(b.workdir())
     return result
@@ -188,9 +209,9 @@ def update_draft(release, record, *, status, synthetic=False):
     body,count = re.subn(r"(?m)^"+marker+r"[^\n]*",marker+status,release["body"],count=1)
     if count!=1:
         raise b.BackupError("stage_release_status_marker_missing")
-    updated = b.api("/releases/"+str(int(release["id"])),"PATCH",{"body":body,"draft":True,"target_commitish":RELEASE_TARGET})
+    updated = storage_call("update_draft",b.api,"/releases/"+str(int(release["id"])),"PATCH",{"body":body,"draft":True,"target_commitish":RELEASE_TARGET})
     if (release_record(updated,synthetic=synthetic)!=record or updated["body"]!=body
-            or updated["id"]!=release["id"] or updated["tag_name"]!=release["tag_name"]):
+            or updated["id"]!=release["id"]):
         raise b.BackupError("stage_release_update_mismatch")
     return updated
 
@@ -220,7 +241,7 @@ def storage_probe():
             update_draft(release,record,status="成功（架空ファイルのみ）",synthetic=True)
             # Only the verified, exact dummy Draft is eligible for deletion.
             release,_=checked_release(synthetic=True)
-            b.github(["api","--method","DELETE","repos/"+b.REPOSITORY+"/releases/"+str(int(release["id"]))])
+            storage_call("delete_dummy_draft",b.github,["api","--method","DELETE","repos/"+b.REPOSITORY+"/releases/"+str(int(release["id"]))])
         finally:
             for k,value in previous.items():
                 if value is None:
@@ -328,8 +349,11 @@ def main():
         if result is not None:
             print(json.dumps(result,ensure_ascii=False))
         return 0
-    except (b.BackupError,p.ProbeError):
-        print("Stage backup stopped: validation or operation failed",file=sys.stderr)
+    except (b.BackupError,p.ProbeError) as exc:
+        reason=str(exc)
+        # Only known-shape Stage guard codes, never raw external errors.
+        code=reason if re.fullmatch(r"stage_[a-z_]+",reason) else "validation_or_operation_failed"
+        print("Stage backup stopped: "+code,file=sys.stderr)
     except Exception:
         print("Stage backup stopped: unexpected failure",file=sys.stderr)
     return 1

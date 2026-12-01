@@ -62,9 +62,10 @@ class StageGuardTests(unittest.TestCase):
             record={"project_ref":s.STAGE,"server_major":17,"sha256":hashlib.sha256(b"synthetic").hexdigest()}
             (root/"record.json").write_text(json.dumps(record))
             self.assertEqual(s.check_archive(root),record)
-            stored=dict(record,backup_source_sha="a"*40,synthetic_only=False)
-            release={"draft":True,"target_commitish":"main","tag_name":s.TAG+"1-1","body":"test\n\n"+json.dumps(stored)}
+            stored=dict(record,backup_source_sha="a"*40,synthetic_only=False,backup_tag=s.TAG+"1-1")
+            release={"draft":True,"target_commitish":"main","tag_name":s.TAG+"1-1","name":s.release_title("1",False),"body":"test\n\n"+json.dumps(stored)}
             self.assertEqual(s.release_record(release),stored)
+            self.assertEqual(s.release_record({**release,"tag_name":"untagged-"+"f"*20}),stored)
             for bad in ({**release,"draft":False},{**release,"target_commitish":"a"*40},{**release,"tag_name":"db-backup-1-1"},{**release,"body":"test\n\n"+json.dumps({**stored,"project_ref":s.PROD})},{**release,"body":"test\n\n"+json.dumps({**stored,"synthetic_only":True})}):
                 with self.assertRaises(b.BackupError):
                     s.release_record(bad)
@@ -95,14 +96,32 @@ class StageGuardTests(unittest.TestCase):
                 self.assertEqual(s.publish_archive(root,synthetic=True)["asset_id"],4)
 
     def test_storage_refuses_other_run_source_and_asset(self):
-        record={"project_ref":s.STAGE,"server_major":17,"sha256":"b"*64,"backup_source_sha":"a"*40,"synthetic_only":False}
-        release={"id":3,"draft":True,"target_commitish":"main","tag_name":s.TAG+"12-1","body":"test\n\n"+json.dumps(record),"assets":[{"id":4,"name":"backup.tar.gpg","state":"uploaded"}]}
+        record={"project_ref":s.STAGE,"server_major":17,"sha256":"b"*64,"backup_source_sha":"a"*40,"synthetic_only":False,"backup_tag":s.TAG+"12-1"}
+        release={"id":3,"draft":True,"target_commitish":"main","tag_name":"untagged-"+"f"*20,"name":s.release_title("12",False),"body":"test\n\n"+json.dumps(record),"assets":[{"id":4,"name":"backup.tar.gpg","state":"uploaded"}]}
         env={"GITHUB_RUN_ID":"12","BACKUP_SOURCE_SHA":"a"*40,"BACKUP_RELEASE_ID":"3","BACKUP_ASSET_ID":"4","BACKUP_SHA256":"b"*64}
         with patch.dict(os.environ,env),patch.object(b,"api",return_value=release):
             self.assertEqual(s.checked_release()[1],record)
             for key,value in (("BACKUP_SOURCE_SHA","c"*40),("BACKUP_ASSET_ID","5"),("GITHUB_RUN_ID","13"),("BACKUP_SHA256","d"*64)):
                 with self.subTest(key=key),patch.dict(os.environ,{key:value}),self.assertRaises(b.BackupError):
                     s.checked_release()
+
+    def test_draft_tag_normalized_after_patch(self):
+        record={"project_ref":s.STAGE,"server_major":17,"sha256":"b"*64,"backup_source_sha":"a"*40,"synthetic_only":True,"backup_tag":s.PROBE_TAG+"12-1"}
+        release={"id":3,"draft":True,"target_commitish":"main","tag_name":record["backup_tag"],"name":s.release_title("12",True),"body":"test\n\n保管試験：未完了\n\n"+json.dumps(record),"assets":[{"id":4,"name":"backup.tar.gpg","state":"uploaded"}]}
+        def update(path,method,body):
+            self.assertEqual((path,method),("/releases/3","PATCH"))
+            self.assertIs(body["draft"],True)
+            return {**release,**body,"tag_name":"untagged-"+"f"*20}
+        with patch.object(b,"api",side_effect=update):
+            result=s.update_draft(release,record,status="成功（架空ファイルのみ）",synthetic=True)
+            self.assertEqual(result["tag_name"],"untagged-"+"f"*20)
+            self.assertEqual(s.release_record(result,synthetic=True),record)
+        # Internal placeholder is never a substitute for the immutable logical
+        # identity. Reject wrong kind, published, title or unrelated real tag.
+        for bad in ({**result,"draft":False},{**result,"name":"other"},
+                    {**result,"tag_name":"unrelated"},{"id":3,**result,"body":"test\n\n"+json.dumps({**record,"backup_tag":s.TAG+"12-1"})}):
+            with self.assertRaises(b.BackupError):
+                s.release_record(bad,synthetic=True)
 
     def test_probe_refuses_db_credentials(self):
         with patch.dict(os.environ,{"SUPABASE_DB_URL":"not-a-real-secret"}),patch.object(s,"publish_archive") as publish:

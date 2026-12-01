@@ -25,6 +25,10 @@ LEGACY_CANDIDATE = CANDIDATE.parent / "s1-compat" / "01_legacy_cutover_CANDIDATE
 LEGACY_SHA256 = "cd29743a4f213b234eb3d964938b6120e571e85a0dcfe071b20a5c15a8bcbf0f"
 PARITY_PREFLIGHT = CANDIDATE.parent / "23_s2_s3_isolated_preflight.sql"
 PARITY_SHA256 = "09447f116275095273c24163712f178adf25a5a2c5c1a5647ec1216e5cc144b4"
+S2_CANDIDATE = CANDIDATE.parent / "s2-profile" / "01_profile_media_CANDIDATE.sql"
+S2_SHA256 = "346ddb429d3ae6036bd2c6ebdf5bf01f80a16375defc2018de6e66132ad99f87"
+FUNCTIONAL_PROBE = CANDIDATE.parent / "s1-compat" / "02_real_function_probe.sql"
+FUNCTIONAL_SHA256 = "4f54eb91bb9a8b8639f197226c470a0f48c5117024a8424d518c1691765e7949"
 MARKER = "S1_DDL_REHEARSAL_ROLLED_BACK_NOT_RELEASE_APPROVAL"
 FORBIDDEN = ("SUPABASE_DB_URL", "PADEL_BACKUP_DB_URL", s.DB_SECRET,
              "DATABASE_URL", "SUPABASE_ACCESS_TOKEN", "PADEL_BACKUP_PASSPHRASE")
@@ -132,10 +136,16 @@ def combined_candidate_bytes():
     legacy = LEGACY_CANDIDATE.read_bytes()
     if hashlib.sha256(legacy).hexdigest() != LEGACY_SHA256:
         raise b.BackupError("s1_legacy_checksum_mismatch")
+    s2 = S2_CANDIDATE.read_bytes()
+    if hashlib.sha256(s2).hexdigest() != S2_SHA256:
+        raise b.BackupError("s1_s2_checksum_mismatch")
+    probe = FUNCTIONAL_PROBE.read_bytes()
+    if hashlib.sha256(probe).hexdigest() != FUNCTIONAL_SHA256:
+        raise b.BackupError("s1_functional_checksum_mismatch")
     boundary = b"\nROLLBACK;\n\\echo "
     if data.count(boundary) != 1:
         raise b.BackupError("s1_candidate_transaction_invalid")
-    return data.replace(boundary, b"\n" + legacy + boundary, 1)
+    return data.replace(boundary, b"\n" + legacy + b"\n" + probe + b"\n" + s2 + boundary, 1)
 
 
 def download():
@@ -226,6 +236,8 @@ def rehearse():
                 timeout=900)
             if MARKER not in output.decode("utf-8").splitlines():
                 raise b.BackupError("s1_rollback_marker_missing")
+            if "S1_SYNTHETIC_NEW_RPC_SMOKE_PASS" not in output.decode("utf-8").splitlines():
+                raise b.BackupError("s1_functional_marker_missing")
             assert_offline(target, project)
             if target.query(b.INVENTORY) != inventory:
                 raise b.BackupError("s1_rollback_inventory_mismatch")

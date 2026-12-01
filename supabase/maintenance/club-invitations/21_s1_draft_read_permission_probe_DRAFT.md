@@ -1,0 +1,13 @@
+# S1 independent review remediation: synthetic Draft read permission probe
+2026-12-01. TASK-08-02 / Issue #262 / Draft PR #273. Review https://github.com/g-ambe/Padel-match/issues/262#issuecomment-7299731399 (HEAD 40f42b7508fd8cb27fe954831c6c6835d5b183f3): NO-GO actual S0 replay. Accept finding: github.token permissions are job-wide, not step-wide.
+
+## Scope
+Remove real S1 replay job and its dispatch path until the read-only experiment and independent review succeed. Existing production and S0 jobs unchanged; runner and candidate SQL unchanged. New manual input `padel-hub-staging-s1-read-probe`, exact branch `task-08-02/club-invitations`. No Stage Environment, passphrase, DB credentials, real archive access or decryption. PR CI tests synthetic inputs only.
+
+Three distinct jobs on GitHub-hosted runners: create fixed dummy bytes in synthetic Draft (contents:write), GET only by ID (contents:read), clean up same-run/attempt synthetic Draft (contents:write, runs even if read failed provided creation completed). Bind source SHA, run/attempt, exact asset ID/name/size/digest, draft and synthetic marker. No writes from read job; no mutation test against actual Release. Read metadata/asset stage logged, HTTP 403/404 separately identified, other errors remain inconclusive. Cleanup does not delete real or older releases; incomplete creation or cancellation may leave a synthetic Draft, inspect manually before deleting. No artifacts uploaded. Do not rerun old failed jobs, use a fresh dispatch (attempt binding). 
+
+## Decision gate
+If both GET calls and dummy payload verification pass, use contents:read for future actual S1 replay and independent re-review. If metadata or asset GET fails 403/404, confirm permissions and consider isolated retrieval/restore jobs with an independently reviewed private encrypted transfer. Public repository Actions artifacts are accessible to readers, so do NOT transfer real archive via a normal Actions artifact without an approved separate confidentiality design. No new PAT or paid service approved. If other errors, investigate; no automatic fallback. Stage application remains NO-GO (legacy RPC, role and regression gates).
+
+GitHub docs: https://docs.github.com/en/actions/tutorials/authenticate-with-github_token ; https://docs.github.com/en/rest/releases/releases#get-a-release ; https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts . 
+Unit tests added (11 synthetic). Actual CI and dummy probe pending. No actual S0 replay, DB operations, production changes, Release changes in this authoring action, merge or deploy. Project #2 unsynchronized.

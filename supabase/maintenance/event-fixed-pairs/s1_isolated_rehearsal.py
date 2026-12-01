@@ -23,6 +23,8 @@ CANDIDATE = Path(__file__).resolve().parent.parent / "club-invitations" / "18_s1
 CANDIDATE_SHA256 = "f36895fb6ec1f6b6ae1ec957f49e00531a2f7096100f0fe51a7b30b604ae0e9f"
 LEGACY_CANDIDATE = CANDIDATE.parent / "s1-compat" / "01_legacy_cutover_CANDIDATE.sql"
 LEGACY_SHA256 = "726b3fed4ca9596844d34e22bc5f248a36af3f7fec4fb383c4cf2f688f44d4d1"
+PARITY_PREFLIGHT = CANDIDATE.parent / "23_s2_s3_isolated_preflight.sql"
+PARITY_SHA256 = "09447f116275095273c24163712f178adf25a5a2c5c1a5647ec1216e5cc144b4"
 MARKER = "S1_DDL_REHEARSAL_ROLLED_BACK_NOT_RELEASE_APPROVAL"
 FORBIDDEN = ("SUPABASE_DB_URL", "PADEL_BACKUP_DB_URL", s.DB_SECRET,
              "DATABASE_URL", "SUPABASE_ACCESS_TOKEN", "PADEL_BACKUP_PASSPHRASE")
@@ -66,6 +68,20 @@ def inspect_legacy(target):
     if not isinstance(report, list) or len(report) < 4:
         raise b.BackupError("s1_legacy_inspection_incomplete")
     print("S1 legacy metadata: " + json.dumps(report, ensure_ascii=True), flush=True)
+
+
+def inspect_parity(target):
+    data = PARITY_PREFLIGHT.read_bytes()
+    if hashlib.sha256(data).hexdigest() != PARITY_SHA256:
+        raise b.BackupError("s1_parity_checksum_mismatch")
+    report = json.loads(target.sql(data.decode("utf-8")))
+    expected = {"s2": {"private_profile", "media_objects", "media_operations", "media_attempts", "facility_master", "facility_selection"},
+                "s3": {"clubs", "members", "player_profiles", "public_directory", "member_roster", "membership_list", "named_join", "member_rls", "profiles_rls"}}
+    if (not isinstance(report, dict) or set(report) != set(expected)
+        or any(not isinstance(report[k], dict) or set(report[k]) != v for k, v in expected.items())
+        or any(value is not None and type(value) is not bool for group in report.values() for value in group.values())):
+        raise b.BackupError("s1_parity_report_invalid")
+    print("S2/S3 isolated metadata: " + json.dumps(report, ensure_ascii=True), flush=True)
 
 
 def reject_credentials(action):
@@ -204,6 +220,7 @@ def rehearse():
             postgres = b.LocalRestore(target.container, user="postgres")
             assert_offline(postgres, project)
             inspect_legacy(postgres)
+            inspect_parity(postgres)
             output = b.run(postgres.prefix + b.PSQL, phase="s1_candidate_failed",
                 env=b.clean_env(), data=b"SET padel.s1_isolated_rehearsal='s0-restored-offline';\n" + data,
                 timeout=900)

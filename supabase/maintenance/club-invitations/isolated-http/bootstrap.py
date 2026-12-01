@@ -7,8 +7,24 @@ def sql(s):
  return r.stdout
 sql('CREATE SCHEMA vault;CREATE TABLE vault.decrypted_secrets(name text,decrypted_secret text);GRANT USAGE ON SCHEMA auth,extensions TO PUBLIC;GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA auth,extensions TO PUBLIC;')
 M=P/'migrations';G=P/'maintenance/group-foundation';E=P/'maintenance/club-invitations/isolated-evidence'
+dependency = os.environ.get('TASK0802_DEPENDENCY') == '1'
 for f in sorted(M.glob('*.sql')):
- if '0001'<=f.name[:4]<='0039' or '0044'<=f.name[:4]<='0052' or f.name[:4] in ('0054','0055'):sql(f.read_text())
+ if '0001'<=f.name[:4]<='0039':sql(f.read_text())
+if dependency:
+ import re
+ migration=(M/'0040_event_fixed_pairs.sql').read_text()
+ # Existing synthetic-only baseline adaptation; never use on Stage or production.
+ migration,n=re.subn(r'do \$guard\$.*?end \$guard\$;', '-- synthetic baseline: production compatibility preflight omitted',migration,count=1,flags=re.S|re.I)
+ assert n==1;sql(migration)
+ for name in ('0041_atomic_round_lineups.sql','0042_round_lineup_safety.sql','0043_match_results_one_per_match.sql','20261125010835_nonfixed_round_lineup_protection.sql'):sql((M/name).read_text())
+for f in sorted(M.glob('*.sql')):
+ if '0044'<=f.name[:4]<='0052' or f.name[:4] in ('0054','0055'):
+  if dependency and '0048'<=f.name[:4]<='0051':
+   if f.name.startswith('0048'):
+    candidate=(P/'maintenance/club-invitations/s2-profile/01_profile_media_CANDIDATE.sql').read_text()
+    sql("BEGIN; SET LOCAL padel.s1_isolated_rehearsal='s0-restored-offline';\n"+candidate+'\nCOMMIT;')
+   continue
+  sql(f.read_text())
 sql('REVOKE ALL ON public.club_members FROM anon;')
 for f in sorted(M.glob('*.sql')):
  if '0056'<=f.name[:4]<='0060':sql(f.read_text())
@@ -16,7 +32,12 @@ sql((G/'139_h38_prod_link_scoped_preview_candidate.sql').read_text());sql((M/'00
 h51=(G/'164_h51_postcommit_safe_legacy_approval_guard_CANDIDATE.sql').read_text()
 for old in (" OR to_regclass('public.club_owner_transfer_requests') IS NULL\n"," OR (SELECT count(*) FROM supabase_migrations.schema_migrations\n     WHERE name='task08_prod_phase2_atomic') <> 1\n"):
  assert h51.count(old)==1;h51=h51.replace(old,'')
-sql(h51);sql((M/'20261125032915_group_member_public_choice.sql').read_text())
+if dependency:
+ sql('CREATE TABLE public.club_owner_transfer_requests(id uuid primary key)')
+ bridge=(P/'maintenance/club-invitations/s3-groups/00_stage_named_bridge_CANDIDATE.sql').read_text()
+ choice=(P/'maintenance/club-invitations/s3-groups/01_public_choice_CANDIDATE.sql').read_text()
+ sql("BEGIN; SET LOCAL padel.s1_isolated_rehearsal='s0-restored-offline';\n"+bridge+'\n'+choice+'\nCOMMIT;')
+else:sql(h51);sql((M/'20261125032915_group_member_public_choice.sql').read_text())
 h52=(G/'168_h52_media_reference_guard_CANDIDATE.sql').read_text()
 for old in (" OR to_regclass('public.h51_postcutover_data_preservation') IS NULL\n"," OR NOT EXISTS(SELECT 1 FROM public.h51_postcutover_data_preservation WHERE marker='retained')\n"," OR (SELECT count(*) FROM supabase_migrations.schema_migrations WHERE name='task08_prod_phase2_atomic')<>1\n"):
  assert h52.count(old)==1;h52=h52.replace(old,'')

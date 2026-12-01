@@ -3,6 +3,7 @@ import os, pathlib, subprocess, time, uuid
 
 D=['docker','--host=unix:///var/run/docker.sock']
 name='padel-s1-synthetic-'+uuid.uuid4().hex[:12]
+started=False
 env={k:v for k,v in os.environ.items() if k not in ('DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH')}
 def docker(*args, **kw): return subprocess.run(D+list(args),env=env,check=True,text=True,capture_output=True,**kw)
 def sql(s):
@@ -12,6 +13,7 @@ def sql(s):
   raise
 try:
  docker('run','--pull=never','-d','--name',name,'--network','none','--tmpfs','/var/lib/postgresql/data:rw,size=128m','-e','POSTGRES_PASSWORD=synthetic','postgres:17-alpine')
+ started=True
  for _ in range(100):
   try:
    if sql('select 1;')=='1':
@@ -47,5 +49,6 @@ try:
  RESET ROLE; DO $$BEGIN ASSERT (SELECT count(*) FROM public.synthetic_log)=1; END$$;''')
  print('PASS synthetic manual forwarding, auto rejection, direct bypass, unauthorized and unchanged rows')
 finally:
- try: docker('rm','-f','-v',name)
- except subprocess.CalledProcessError: pass
+ if started:
+  docker('rm','-f','-v',name)
+  assert not docker('ps','-a','--filter','name=^/'+name+'$','--format','{{.Names}}').stdout.strip(), 'synthetic container cleanup failed'

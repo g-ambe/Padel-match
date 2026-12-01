@@ -26,6 +26,45 @@ FORBIDDEN = ("SUPABASE_DB_URL", "PADEL_BACKUP_DB_URL", s.DB_SECRET,
              "DATABASE_URL", "SUPABASE_ACCESS_TOKEN", "PADEL_BACKUP_PASSPHRASE")
 STATUS = "復元確認：成功（件数・値・RLS・権限・定義照合）"
 
+# Return only predefined booleans and fixed function identifiers. Definitions are
+# inspected inside the offline DB and never emitted, saved or included in errors.
+LEGACY_INSPECTION = r"""SELECT coalesce(json_agg(json_build_object(
+ 'name', n.nspname || '.' || p.proname,
+ 'arguments', pg_get_function_identity_arguments(p.oid),
+ 'definition_md5', md5(pg_get_functiondef(p.oid)),
+ 'security_definer', p.prosecdef,
+ 'authenticated_execute', has_function_privilege('authenticated',p.oid,'EXECUTE'),
+ 'anon_execute', has_function_privilege('anon',p.oid,'EXECUTE'),
+ 'service_execute', has_function_privilege('service_role',p.oid,'EXECUTE'),
+ 'uses_auth_uid', lower(pg_get_functiondef(p.oid)) LIKE '%auth.uid%',
+ 'uses_event_authorization', lower(pg_get_functiondef(p.oid)) LIKE '%can_operate_event%',
+ 'locks_for_update', lower(pg_get_functiondef(p.oid)) LIKE '%for update%',
+ 'uses_advisory_lock', lower(pg_get_functiondef(p.oid)) LIKE '%advisory%',
+ 'mentions_auto', lower(pg_get_functiondef(p.oid)) LIKE '%auto%',
+ 'mentions_manual', lower(pg_get_functiondef(p.oid)) LIKE '%manual%',
+ 'writes_rounds', lower(pg_get_functiondef(p.oid)) ~ '(insert[[:space:]]+into|update|delete[[:space:]]+from)[[:space:]]+(public\.)?rounds',
+ 'writes_matches', lower(pg_get_functiondef(p.oid)) ~ '(insert[[:space:]]+into|update|delete[[:space:]]+from)[[:space:]]+(public\.)?matches',
+ 'writes_players', lower(pg_get_functiondef(p.oid)) ~ '(insert[[:space:]]+into|update|delete[[:space:]]+from)[[:space:]]+(public\.)?match_players',
+ 'writes_results', lower(pg_get_functiondef(p.oid)) ~ '(insert[[:space:]]+into|update|delete[[:space:]]+from)[[:space:]]+(public\.)?match_results',
+ 'calls_legacy_create', lower(pg_get_functiondef(p.oid)) LIKE '%security_private.create_round%',
+ 'calls_legacy_delete', lower(pg_get_functiondef(p.oid)) LIKE '%security_private.delete_match%',
+ 'mentions_revision', lower(pg_get_functiondef(p.oid)) LIKE '%revision%',
+ 'mentions_request', lower(pg_get_functiondef(p.oid)) LIKE '%request_id%',
+ 'mentions_fixed_pair', lower(pg_get_functiondef(p.oid)) LIKE '%fixed_pair%'
+) ORDER BY n.nspname,p.proname,pg_get_function_identity_arguments(p.oid)),'[]'::json)
+FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+WHERE p.prokind='f' AND ((n.nspname='public' AND p.proname IN
+ ('create_friendly_round','delete_friendly_match','save_friendly_match_score'))
+ OR (n.nspname='security_private' AND p.proname IN
+ ('create_round','delete_match','can_operate_event')))"""
+
+
+def inspect_legacy(target):
+    report = target.query(LEGACY_INSPECTION)
+    if not isinstance(report, list) or len(report) < 4:
+        raise b.BackupError("s1_legacy_inspection_incomplete")
+    print("S1 legacy metadata: " + json.dumps(report, ensure_ascii=True), flush=True)
+
 
 def reject_credentials(action):
     if any(k in os.environ for k in FORBIDDEN):
@@ -151,6 +190,7 @@ def rehearse():
             inventory = target.query(b.INVENTORY)
             postgres = b.LocalRestore(target.container, user="postgres")
             assert_offline(postgres, project)
+            inspect_legacy(postgres)
             output = b.run(postgres.prefix + b.PSQL, phase="s1_candidate_failed",
                 env=b.clean_env(), data=b"SET padel.s1_isolated_rehearsal='s0-restored-offline';\n" + data,
                 timeout=900)

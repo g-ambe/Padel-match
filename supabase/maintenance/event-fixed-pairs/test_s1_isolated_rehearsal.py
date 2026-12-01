@@ -25,6 +25,17 @@ class GuardTests(unittest.TestCase):
     def test_exact_candidate(self):
         self.assertIn(x.MARKER.encode(), x.candidate_bytes())
 
+    def test_legacy_inspection_requires_metadata(self):
+        target = Mock()
+        target.query.return_value = []
+        with self.assertRaises(b.BackupError):
+            x.inspect_legacy(target)
+        target.query.assert_called_once_with(x.LEGACY_INSPECTION)
+
+    def test_legacy_query_never_returns_function_body(self):
+        self.assertNotIn("'definition',", x.LEGACY_INSPECTION)
+        self.assertIn("md5(pg_get_functiondef(p.oid))", x.LEGACY_INSPECTION)
+
     def test_verified_release(self):
         self.assertEqual(x.verify_release(release_fixture())["sha256"], x.DIGEST)
 

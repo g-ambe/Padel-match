@@ -25,6 +25,11 @@ class GuardTests(unittest.TestCase):
     def test_exact_candidate(self):
         self.assertIn(x.MARKER.encode(), x.candidate_bytes())
 
+    def test_cutover_is_inside_rollback(self):
+        data = x.combined_candidate_bytes()
+        self.assertLess(data.index(b'CREATE FUNCTION security_private.create_round('), data.rindex(b'ROLLBACK;'))
+        self.assertEqual(data.count(b'\nROLLBACK;\n'), 1)
+
     def test_legacy_inspection_requires_metadata(self):
         target = Mock()
         target.query.return_value = []

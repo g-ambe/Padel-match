@@ -21,6 +21,8 @@ SIZE = 411088
 TABLES = 73
 CANDIDATE = Path(__file__).resolve().parent.parent / "club-invitations" / "18_s1_isolated_rollback_CANDIDATE.sql"
 CANDIDATE_SHA256 = "f36895fb6ec1f6b6ae1ec957f49e00531a2f7096100f0fe51a7b30b604ae0e9f"
+LEGACY_CANDIDATE = CANDIDATE.parent / "s1-compat" / "01_legacy_cutover_CANDIDATE.sql"
+LEGACY_SHA256 = "726b3fed4ca9596844d34e22bc5f248a36af3f7fec4fb383c4cf2f688f44d4d1"
 MARKER = "S1_DDL_REHEARSAL_ROLLED_BACK_NOT_RELEASE_APPROVAL"
 FORBIDDEN = ("SUPABASE_DB_URL", "PADEL_BACKUP_DB_URL", s.DB_SECRET,
              "DATABASE_URL", "SUPABASE_ACCESS_TOKEN", "PADEL_BACKUP_PASSPHRASE")
@@ -109,6 +111,17 @@ def candidate_bytes():
     return data
 
 
+def combined_candidate_bytes():
+    data = candidate_bytes()
+    legacy = LEGACY_CANDIDATE.read_bytes()
+    if hashlib.sha256(legacy).hexdigest() != LEGACY_SHA256:
+        raise b.BackupError("s1_legacy_checksum_mismatch")
+    boundary = b"\nROLLBACK;\n\\echo "
+    if data.count(boundary) != 1:
+        raise b.BackupError("s1_candidate_transaction_invalid")
+    return data.replace(boundary, b"\n" + legacy + boundary, 1)
+
+
 def download():
     s.configure("download")
     os.environ.update(BACKUP_RELEASE_ID=str(RELEASE), BACKUP_ASSET_ID=str(ASSET),
@@ -158,7 +171,7 @@ def verify_rollback(target, files, manifest):
 
 
 def rehearse():
-    data = candidate_bytes()
+    data = combined_candidate_bytes()
     s.configure("restore")
     b.passphrase()
     root = b.workdir()

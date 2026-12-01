@@ -27,6 +27,8 @@ PARITY_PREFLIGHT = CANDIDATE.parent / "23_s2_s3_isolated_preflight.sql"
 PARITY_SHA256 = "09447f116275095273c24163712f178adf25a5a2c5c1a5647ec1216e5cc144b4"
 S2_CANDIDATE = CANDIDATE.parent / "s2-profile" / "01_profile_media_CANDIDATE.sql"
 S2_SHA256 = "346ddb429d3ae6036bd2c6ebdf5bf01f80a16375defc2018de6e66132ad99f87"
+S3_CANDIDATE = CANDIDATE.parent / "s3-groups" / "01_public_choice_CANDIDATE.sql"
+S3_SHA256 = "57dea5089a14e2e57d7eb8b4b4e87ee033788da1558e6beea74086ddeed45846"
 FUNCTIONAL_PROBE = CANDIDATE.parent / "s1-compat" / "02_real_function_probe.sql"
 FUNCTIONAL_SHA256 = "4f54eb91bb9a8b8639f197226c470a0f48c5117024a8424d518c1691765e7949"
 MARKER = "S1_DDL_REHEARSAL_ROLLED_BACK_NOT_RELEASE_APPROVAL"
@@ -142,10 +144,13 @@ def combined_candidate_bytes():
     probe = FUNCTIONAL_PROBE.read_bytes()
     if hashlib.sha256(probe).hexdigest() != FUNCTIONAL_SHA256:
         raise b.BackupError("s1_functional_checksum_mismatch")
+    s3 = S3_CANDIDATE.read_bytes()
+    if hashlib.sha256(s3).hexdigest() != S3_SHA256:
+        raise b.BackupError("s1_s3_checksum_mismatch")
     boundary = b"\nROLLBACK;\n\\echo "
     if data.count(boundary) != 1:
         raise b.BackupError("s1_candidate_transaction_invalid")
-    return data.replace(boundary, b"\n" + legacy + b"\n" + probe + b"\n" + s2 + boundary, 1)
+    return data.replace(boundary, b"\n" + legacy + b"\n" + probe + b"\n" + s2 + b"\n" + s3 + boundary, 1)
 
 
 def download():

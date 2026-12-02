@@ -32,6 +32,13 @@ SELECT p.oid, p.proacl, p.proowner, p.prosecdef, p.proconfig
 FROM pg_catalog.pg_proc p
 WHERE p.oid IN (to_regprocedure('public.review_player_profile_link(uuid,text,text)'),
  to_regprocedure('public.review_player_profile_link_named(uuid,text,text,text,boolean)'));
+-- Fail closed if each statement is accidentally run in autocommit mode.
+DO $transaction_required$ BEGIN
+ IF to_regclass('pg_temp.task0802_stage_review_acl') IS NULL THEN
+  RAISE EXCEPTION 'S3 explicit transaction required';
+ END IF;
+END $transaction_required$;
+
 -- TASK-08 / H51: ISOLATED REHEARSAL CANDIDATE ONLY. NOT A PROD MIGRATION.
 -- After Phase2 COMMIT, preserve new name/public-consent approvals while blocking
 -- legacy browser calls that would approve a link WITHOUT that confirmation.

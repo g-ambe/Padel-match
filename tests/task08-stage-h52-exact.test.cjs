@@ -48,16 +48,26 @@ test('exact H52 protects source media, target image, unknown FK, merge and audit
  assert.equal((await d.query('select status from player_profile_link_requests where id=$1',[bad])).rows[0].status,'pending');
  await d.query('insert into player_profiles(id,display_name) values($1,$2)',[id(311),'架空通常']);
  const n=(await d.query("insert into club_members(club_id,player_profile_id,role) values($1,$2,'member') returning id",[id(600),id(311)])).rows[0].id;
+ await d.query('insert into official_events(id,club_id,title) values($1,$2,$3)',[id(720),id(600),'架空公式戦']);
+ await d.query('insert into official_opponents(id,official_event_id,opponent_team_name) values($1,$2,$3)',[id(721),id(720),'架空対戦相手']);
+ await d.query('insert into official_matches(id,official_event_id,official_opponent_id,match_order,our_player1_profile_id,our_score,opponent_score,youtube_url) values($1,$2,$3,1,$4,6,4,$5)',[id(722),id(720),id(721),id(311),'https://example.test/synthetic']);
  await f.as(1);const link=await f.rpc('request_player_profile_link',[id(600),n,id(6)]);await f.as(6);const preview=await f.rpc('get_player_profile_link_request',[link]);
  const result=await f.rpc('review_player_profile_link_named',[link,preview.review_token,'架空本人',null,false]);await d.exec('reset role');
  assert.deepEqual((await d.query('select to_jsonb(t) v from player_profile_private t where profile_id=$1',[id(106)])).rows[0].v,target);
  assert.equal((await d.query('select player_profile_id from club_members where id=$1',[n])).rows[0].player_profile_id,id(106));
+ const official= (await d.query('select our_player1_profile_id,our_score,opponent_score,youtube_url from official_matches where id=$1',[id(722)])).rows[0];
+ assert.deepEqual(official,{our_player1_profile_id:id(106),our_score:6,opponent_score:4,youtube_url:'https://example.test/synthetic'});
+ const officialAudit=(await d.query("select before_row,after_row from profile_link_private.merge_changes where merge_id=$1 and source_table='official_matches' and row_id=$2",[result.merge_id,id(722)])).rows[0];
+ assert.equal(officialAudit.before_row.our_player1_profile_id,id(311));assert.equal(officialAudit.after_row.our_player1_profile_id,id(106));
+
  assert.equal((await d.query("select count(*)::int n from profile_link_private.merge_changes where merge_id=$1 and source_table='club_members'",[result.merge_id])).rows[0].n,1);
  let restore=read('supabase/maintenance/group-member-public-choice/02_restore_compat_candidate.sql');
  restore=restore.replace(/^begin;\s*$/im,'').replace(/^rollback;\s*$/im,'').replace('-- 復旧対象挿入位置',`insert into reviewed_merge_restore values ('${result.merge_id}');`);
  await d.exec(restore);
  assert.equal((await d.query('select player_profile_id from club_members where id=$1',[n])).rows[0].player_profile_id,id(311));
  assert((await d.query('select restored_at from player_profile_merges where id=$1',[result.merge_id])).rows[0].restored_at);
+ assert.deepEqual((await d.query('select our_player1_profile_id,our_score,opponent_score,youtube_url from official_matches where id=$1',[id(722)])).rows[0],{our_player1_profile_id:id(311),our_score:6,opponent_score:4,youtube_url:'https://example.test/synthetic'});
+
  assert.deepEqual((await d.query('select to_jsonb(t) v from player_profile_private t where profile_id=$1',[id(106)])).rows[0].v,target);
  await d.exec('create table synthetic_extra_fk(id uuid references player_profiles(id))');await d.exec('SAVEPOINT unknown_fk');await assert.rejects(()=>d.exec('select profile_link_private.check_reference_schema()'),/未確認の外部キー/);await d.exec('ROLLBACK TO SAVEPOINT unknown_fk');
  })}finally{await d.close()}

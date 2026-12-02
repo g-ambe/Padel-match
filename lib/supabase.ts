@@ -29,3 +29,18 @@ export function getSupabaseClient(): SupabaseClient | null {
 
   return client;
 }
+
+// Bind notification reads/writes to the verified token captured for this
+// account, even if the shared browser session changes while requests run.
+export async function getVerifiedAccountClient(accountId:string):Promise<SupabaseClient|null> {
+  const shared=getSupabaseClient();
+  if(!shared)return null;
+  const {data:sessionData,error:sessionError}=await shared.auth.getSession();
+  const token=sessionData.session?.access_token;
+  if(sessionError || !token)return null;
+  const {data:identity,error:identityError}=await shared.auth.getUser(token);
+  if(identityError || identity.user?.id!==accountId)return null;
+  const {url,anonKey}=readPublicEnv();
+  if(!url||!anonKey)return null;
+  return createClient(url,anonKey,{global:{headers:{Authorization:`Bearer ${token}`}},auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false}});
+}

@@ -2,8 +2,14 @@ name: クラウドDBバックアップ・隔離復元
 
 on:
   pull_request:
-    types: [labeled]
+    types: [labeled, synchronize, opened, reopened]
   workflow_dispatch:
+    inputs:
+      stage_confirm:
+        description: 'Stage: padel-hub-staging-storage-probe (dummy), padel-hub-staging (backup), padel-hub-staging-s1-read-probe (synthetic), padel-hub-staging-s1-rehearsal (offline); empty on main is production'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: padel-database-backup
@@ -20,7 +26,7 @@ jobs:
        github.event.label.name == 'クラウドDBバックアップ検証' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.head.ref == 'codex/event-fixed-pairs') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.stage_confirm == '') ||
       (github.event_name == 'pull_request' &&
        github.event.pull_request.number == 210 &&
        github.event.label.name == '210最新バックアップ' &&
@@ -122,3 +128,279 @@ jobs:
           BACKUP_RELEASE_ID: ${{ needs.backup.outputs.release_id }}
           PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-db-restore
         run: python3 -B supabase/maintenance/event-fixed-pairs/cloud_backup.py mark
+
+  stage_backup:
+    needs: [stage_isolated_checks, stage_storage_probe]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      inputs.stage_confirm == 'padel-hub-staging'
+    environment: stage-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.store.outputs.release_id }}
+      asset_id: ${{ steps.store.outputs.asset_id }}
+      sha256: ${{ steps.store.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Stage専用ガードの合成試験
+        run: python3 -B -m unittest discover -s supabase/maintenance/event-fixed-pairs -p test_stage_backup.py
+      - name: Stage専用認証情報の事前確認
+        env:
+          PADEL_STAGE_BACKUP_DB_URL: ${{ secrets.PADEL_STAGE_BACKUP_DB_URL }}
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py readiness
+      - name: 固定CLIと公式CAの準備
+        env:
+          PADEL_BACKUP_CA_FILE: ${{ runner.temp }}/padel-stage-ca.crt
+        run: |
+          python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py install-cli
+          python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py prepare-ca
+      - name: Stageの暗号化バックアップ
+        env:
+          PADEL_STAGE_BACKUP_DB_URL: ${{ secrets.PADEL_STAGE_BACKUP_DB_URL }}
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+          PADEL_BACKUP_CA_FILE: ${{ runner.temp }}/padel-stage-ca.crt
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-backup
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py create
+      - name: Stage暗号化ファイルのみ保管
+        id: store
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-backup
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py publish
+
+  stage_restore:
+    needs: stage_backup
+    environment: stage-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Stage暗号化ファイルの再取得
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_RELEASE_ID: ${{ needs.stage_backup.outputs.release_id }}
+          BACKUP_ASSET_ID: ${{ needs.stage_backup.outputs.asset_id }}
+          BACKUP_SHA256: ${{ needs.stage_backup.outputs.sha256 }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-restore
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py download
+      - name: 固定CLIの準備
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py install-cli
+      - name: 隔離DBへ復元・厳格照合
+        env:
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-restore
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py restore
+      - name: Stageの復元状態を記録
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_RELEASE_ID: ${{ needs.stage_backup.outputs.release_id }}
+          BACKUP_ASSET_ID: ${{ needs.stage_backup.outputs.asset_id }}
+          BACKUP_SHA256: ${{ needs.stage_backup.outputs.sha256 }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-stage-db-restore
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py mark
+
+  stage_isolated_checks:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.number == 273 &&
+       github.event.action != 'labeled' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'task-08-02/club-invitations') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/task-08-02/club-invitations' &&
+       inputs.stage_confirm == 'padel-hub-staging')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: 照合済みCLIの準備（秘密情報なし）
+        run: python3 -B supabase/maintenance/event-fixed-pairs/cloud_backup.py install-cli
+      - name: 本番エンジン既存試験・Stageガード（合成値のみ）
+        env:
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: |
+          python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_cloud_connection_probe.py
+          python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_cloud_backup.py
+          python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_stage_backup.py
+      - name: Stage合成DBの取得・暗号化・隔離復元・清掃
+        env:
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_stage_backup_snapshot.py
+ 
+  stage_storage_probe:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      (inputs.stage_confirm == 'padel-hub-staging-storage-probe' ||
+       inputs.stage_confirm == 'padel-hub-staging')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 非公開Draft保管経路の実API試験（架空ファイルのみ）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py storage-probe
+
+  s1_runner_checks:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.number == 273 &&
+       github.event.action != 'labeled' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'task-08-02/club-invitations') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/task-08-02/club-invitations' &&
+       (inputs.stage_confirm == 'padel-hub-staging-s1-read-probe' ||
+        inputs.stage_confirm == 'padel-hub-staging-s1-rehearsal'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: S1隔離ランナーの合成ガード試験（秘密情報なし）
+        run: |
+          python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_s1_isolated_rehearsal.py
+          python3 -B -m unittest discover -v -s supabase/maintenance/event-fixed-pairs -p test_s1_draft_read_probe.py
+
+  # User accepts the residual contents:write risk for this offline rehearsal.
+  # The permission applies to the whole job, not just the download step.
+  s1_offline_rehearsal:
+    needs: s1_runner_checks
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      inputs.stage_confirm == 'padel-hub-staging-s1-rehearsal'
+    environment: stage-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 固定S0暗号化アーカイブを再取得（Release更新なし）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-s1-rehearsal
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_isolated_rehearsal.py download
+      - name: 固定CLIを準備
+        run: python3 -B supabase/maintenance/event-fixed-pairs/stage_backup.py install-cli
+      - name: S0を隔離復元してS1候補をROLLBACK検証
+        env:
+          PADEL_STAGE_BACKUP_PASSPHRASE: ${{ secrets.PADEL_STAGE_BACKUP_PASSPHRASE }}
+          PADEL_BACKUP_WORKDIR: ${{ runner.temp }}/padel-s1-rehearsal
+          SUPABASE_BIN: ${{ runner.temp }}/supabase-tools/supabase
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_isolated_rehearsal.py rehearse
+      - name: 専用作業領域の削除
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/padel-s1-rehearsal"
+
+  s1_dummy_create:
+    needs: s1_runner_checks
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      inputs.stage_confirm == 'padel-hub-staging-s1-read-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.fixture.outputs.release_id }}
+      asset_id: ${{ steps.fixture.outputs.asset_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 架空Draftだけを作成
+        id: fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_draft_read_probe.py create
+
+  s1_dummy_read:
+    needs: s1_dummy_create
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      inputs.stage_confirm == 'padel-hub-staging-s1-read-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 読取専用トークンで架空DraftとAssetをGET
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+          BACKUP_RELEASE_ID: ${{ needs.s1_dummy_create.outputs.release_id }}
+          BACKUP_ASSET_ID: ${{ needs.s1_dummy_create.outputs.asset_id }}
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_draft_read_probe.py read
+
+  s1_dummy_cleanup:
+    needs: [s1_dummy_create, s1_dummy_read]
+    if: >-
+      always() &&
+      needs.s1_dummy_create.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/task-08-02/club-invitations' &&
+      inputs.stage_confirm == 'padel-hub-staging-s1-read-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 同一runの架空Draftだけを削除
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_SOURCE_SHA: ${{ github.sha }}
+          BACKUP_RELEASE_ID: ${{ needs.s1_dummy_create.outputs.release_id }}
+          BACKUP_ASSET_ID: ${{ needs.s1_dummy_create.outputs.asset_id }}
+        run: python3 -B supabase/maintenance/event-fixed-pairs/s1_draft_read_probe.py cleanup

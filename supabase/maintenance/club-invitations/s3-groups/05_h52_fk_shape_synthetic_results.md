@@ -1,0 +1,5 @@
+# H52 FK shape query: synthetic-only result
+
+Base `3e01c9d2cb18b823486c9c23cf8ad4b6a7bb6c63`. `node --test tests/task08-stage-h52-fk-shape.test.cjs`: PASS (1 test, fresh in-memory PGlite). The test executes the unmodified `v_shape_query` extracted from `03_stage_h52_review_CANDIDATE.sql` against independently constructed empty tables, and checks exact matching 15 FKs, extra FK, missing FK and altered ON DELETE action. No real data, services or backup are used. This validates only the extracted catalog comparison, not application of H52, concurrent behavior, or the actual Stage schema.
+
+Stage-specific `merge_profiles` body and all 74 migration-history rows were not available in the latest user message, workspace or existing Issue/PR records checked during this run. A checksum cannot reconstruct those inputs. Until supplied through an authorized source, normal H52 application, original-body hash verification, concurrency, timeout/retry and rollback with the actual H52 patch remain blocked. No history values or function bodies were fabricated. The release remains NO-GO; previously identified real-Auth/Stage and atomic-runner prerequisites remain applicable.
